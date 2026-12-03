@@ -1,0 +1,19 @@
+# colcon build output
+build/
+install/
+log/
+
+# recordings (rosbag2 / CSV / cycle JSON) - research data, kept out of the repo
+bags/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# editors / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store

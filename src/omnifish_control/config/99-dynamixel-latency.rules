@@ -1,0 +1,10 @@
+# Sets the USB latency timer of FTDI serial adapters (ROBOTIS U2D2, USB2Dynamixel) to 1 ms.
+# The default of 16 ms makes every Dynamixel read wait up to 16 ms, which caps the
+# OmniFish control/recording loop at ~62 Hz.
+#
+# Install once (then unplug and replug the adapter):
+#   sudo cp 99-dynamixel-latency.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# Check:
+#   cat /sys/bus/usb-serial/devices/ttyUSB0/latency_timer     # -> 1
+ACTION=="add", SUBSYSTEM=="usb-serial", DRIVER=="ftdi_sio", ATTR{latency_timer}="1"
