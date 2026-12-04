@@ -2,7 +2,7 @@
 
 Control, recording and data tools for the OmniFish robotic fish tail. The tail is driven by one Dynamixel X-series servo (Protocol 2.0, ID 1) through a U2D2 adapter.
 
-This is plain Python with no ROS. It runs on Windows, and also on Linux and macOS.
+This is the `windows` branch: plain Python with no ROS. The ROS 2 Humble version is on the `ros2` branch. It runs on Windows, and also on Linux and macOS.
 
 - **Motion:** a sine wave or an SO(2) CPG around a center angle.
 - **Run length:** a set duration, or a set number of complete tail-beat cycles (useful when collecting data at different frequencies).
@@ -41,7 +41,7 @@ Recordings go to `recordings/`, which is not tracked by git.
 1. Install **Python 3.10 or newer** from python.org. Tick *"Add python.exe to PATH"* in the installer.
 2. Get the code and install the packages. In a terminal (PowerShell or Command Prompt):
    ```bat
-   git clone https://github.com/runjanna26/OmniFish-VISTEC.git OmniFish
+   git clone -b windows https://github.com/runjanna26/OmniFish-VISTEC.git OmniFish
    cd OmniFish
    python -m pip install -r requirements.txt
    ```
