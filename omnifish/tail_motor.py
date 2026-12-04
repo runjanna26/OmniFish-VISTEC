@@ -11,9 +11,11 @@ Setup writes and mode switches are verified, because replies are switched on aro
 """
 import math
 import os
+import sys
 import time
 
 from dynamixel_sdk import COMM_SUCCESS, GroupSyncRead, PacketHandler, PortHandler
+from serial.tools import list_ports
 
 # ---- Control table (X-series) ----
 ADDR_MODEL_NUMBER = 0         # 2 bytes
@@ -54,11 +56,43 @@ class TailMotorError(RuntimeError):
     pass
 
 
+FTDI_VENDOR_ID = 0x0403         # ROBOTIS U2D2 and USB2Dynamixel use FTDI chips
+
+
+def _ports():
+    """Serial ports that have hardware behind them (Linux also lists dozens of unused /dev/ttyS*)."""
+    return [p for p in list_ports.comports() if p.hwid and p.hwid != 'n/a']
+
+
+def list_serial_ports():
+    """[(device, description)] of the serial ports on this computer, FTDI adapters first."""
+    ports = sorted(_ports(), key=lambda p: (p.vid != FTDI_VENDOR_ID, p.device))
+    return [(p.device, p.description or p.device) for p in ports]
+
+
+def resolve_device(device):
+    """'auto' -> the first FTDI adapter (U2D2), or the only serial port; anything else unchanged."""
+    if device and device.lower() != 'auto':
+        return device
+    ports = _ports()
+    ftdi = [p.device for p in ports if p.vid == FTDI_VENDOR_ID]
+    if ftdi:
+        return sorted(ftdi)[0]
+    if len(ports) == 1:
+        return ports[0].device
+    if not ports:
+        raise TailMotorError('no serial port found: is the U2D2 plugged in?')
+    raise TailMotorError('no U2D2 (FTDI) adapter found; choose the port yourself. Ports: '
+                         + ', '.join(p.device for p in ports))
+
+
 def usb_latency_timer(device):
-    """(latency_ms, sysfs_path) of a Linux USB-serial adapter such as the U2D2, or (None, None).
+    """(latency_ms, where) of an FTDI USB-serial adapter such as the U2D2, or (None, None) if unknown.
 
     The FTDI driver holds incoming bytes for up to this many ms (default 16), so every read
     of the motor waits that long and the control loop tops out near 1000 / latency Hz."""
+    if sys.platform.startswith('win'):
+        return _windows_latency_timer(device)
     name = os.path.basename(os.path.realpath(device))   # also resolves /dev/serial/by-id/... links
     path = f'/sys/bus/usb-serial/devices/{name}/latency_timer'
     try:
@@ -66,6 +100,37 @@ def usb_latency_timer(device):
             return int(f.read().strip()), path
     except (OSError, ValueError):
         return None, None
+
+
+def _windows_latency_timer(device):
+    """Reads the FTDI driver's LatencyTimer for COMx from the registry (read-only, no admin needed)."""
+    try:
+        import winreg
+    except ImportError:
+        return None, None
+    root = r'SYSTEM\CurrentControlSet\Enum\FTDIBUS'
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, root) as ftdibus:
+            for i in range(winreg.QueryInfoKey(ftdibus)[0]):
+                adapter = winreg.EnumKey(ftdibus, i)
+                try:
+                    with winreg.OpenKey(ftdibus, adapter + r'\0000\Device Parameters') as params:
+                        if str(winreg.QueryValueEx(params, 'PortName')[0]).upper() != device.upper():
+                            continue
+                        latency = int(winreg.QueryValueEx(params, 'LatencyTimer')[0])
+                        return latency, f'Device Manager > Ports > {device} > Port Settings > Advanced'
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return None, None
+
+
+def latency_advice(device, latency_ms, where):
+    """How to set the FTDI latency timer to 1 ms on this system."""
+    if sys.platform.startswith('win'):
+        return (f'In {where}, set "Latency Timer (msec)" to 1, then unplug and replug the U2D2')
+    return (f'echo 1 | sudo tee {where}  (permanent: install config/99-dynamixel-latency.rules, see the file)')
 
 
 def to_signed(value, bits):
@@ -111,7 +176,11 @@ class TailMotor:
 
     # ---- Session ----
     def open(self, p_gain, d_gain, center_angle):
-        if not self.port.openPort():
+        try:
+            opened = self.port.openPort()
+        except Exception as error:          # pyserial: port missing, or in use by another program
+            raise TailMotorError(f'cannot open {self.device}: {error}') from None
+        if not opened:
             raise TailMotorError(f'cannot open port {self.device}')
         self._open = True
         self._gains = (p_gain, d_gain)
@@ -121,7 +190,11 @@ class TailMotor:
 
             # A previous session may have left replies off: turn them on so setup is verified
             self._set_status_return_level(STATUS_RETURN_ALL)
-            self.model_number = self._read2(ADDR_MODEL_NUMBER)
+            try:
+                self.model_number = self._read2(ADDR_MODEL_NUMBER)
+            except TailMotorError as error:
+                raise TailMotorError(f'no answer from Dynamixel ID {self.dxl_id} on {self.device} at '
+                                     f'{self.baudrate} bps: is the motor powered? ({error})') from None
 
             self._enter_position_mode(center_angle)
 
@@ -134,14 +207,25 @@ class TailMotor:
             self.close()
             raise
 
+    @property
+    def is_open(self):
+        return self._open
+
     def close(self):
         if not self._open:
             return
-        self.packet.write1ByteTxOnly(self.port, self.dxl_id, ADDR_TORQUE_ENABLE, TORQUE_DISABLE)
-        self._set_status_return_level(STATUS_RETURN_ALL)   # leave the motor at its default
-        self.present.clearParam()
-        self.port.closePort()
         self._open = False
+        try:
+            self.packet.write1ByteTxOnly(self.port, self.dxl_id, ADDR_TORQUE_ENABLE, TORQUE_DISABLE)
+            self._set_status_return_level(STATUS_RETURN_ALL)   # leave the motor at its default
+        except Exception:
+            pass                            # adapter already unplugged: nothing left to tell the motor
+        finally:
+            self.present.clearParam()
+            try:
+                self.port.closePort()
+            except Exception:
+                pass
 
     # ---- Mode switches (verified writes; torque must be off to change the mode) ----
     def use_current_mode(self):

@@ -1,19 +1,23 @@
-# colcon build output
+# recordings (CSV / cycle JSON) - research data, kept out of the repo
+recordings/
+bags/
+
+# build output of the old ROS 2 version (colcon)
 build/
 install/
 log/
-
-# recordings (rosbag2 / CSV / cycle JSON) - research data, kept out of the repo
-bags/
 
 # Python
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.venv/
+venv/
 
 # editors / OS
 .vscode/
 .idea/
 *.swp
 .DS_Store
+Thumbs.db

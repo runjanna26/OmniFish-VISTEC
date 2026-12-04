@@ -1,145 +1,118 @@
 # OmniFish tail controller (VISTEC)
 
-ROS 2 Humble control, recording and data tools for the OmniFish robotic fish tail. The tail is driven by one Dynamixel X-series servo (Protocol 2.0, ID 1).
+Control, recording and data tools for the OmniFish robotic fish tail. The tail is driven by one Dynamixel X-series servo (Protocol 2.0, ID 1) through a U2D2 adapter.
+
+This is plain Python with no ROS. It runs on Windows, and also on Linux and macOS.
 
 - **Motion:** a sine wave or an SO(2) CPG around a center angle.
 - **Run length:** a set duration, or a set number of complete tail-beat cycles (useful when collecting data at different frequencies).
 - **Control:**
   - **Position:** the Dynamixel's own PD loop follows the commanded angle.
   - **Muscle model:** adaptive impedance control. Every step the PC computes stiffness K, damping D and feedforward F from the tracking error and sends the torque as goal current.
-- **Recording:** every control-loop sample is published on ROS 2 and recorded to a rosbag2 bag, optionally also to CSV.
-- **GUI:** live control and plots, a record button, and a page for comparing trials.
+- **GUI:** connect to the motor, live control and plots, a record button, and a page for comparing trials.
+- **Recording:** every control-loop sample goes to a CSV file, at 100 Hz by default.
 - **Training data:** recordings are cut into gait cycles and saved as one JSON file per trial, ready to load as `(cycles, 100, features)` arrays.
 
 ## Repository layout
 
 ```
-src/
-├── omnifish_interfaces/          TailSample.msg (one control-loop sample)
-└── omnifish_control/
-    ├── omnifish_control/
-    │   ├── tail_controller_node.py   ROS 2 node: runs the tail, publishes samples
-    │   ├── tail_motor.py             Dynamixel driver (position and current mode)
-    │   ├── waveforms.py              sine, SO(2) CPG, cycle counter
-    │   ├── muscle_model.py           adaptive impedance (muscle) model
-    │   ├── tail_gui.py               PyQt5 / pyqtgraph GUI
-    │   ├── cycles.py                 cycle cutting, JSON export, dataset loading
-    │   └── gait_cycle_cut.py         OnlineGaitSegmenter (cycle cut rule)
-    ├── config/tail.yaml              all parameters
-    ├── config/99-dynamixel-latency.rules   udev rule: USB latency 1 ms
-    └── launch/                       gui.launch.py, tail.launch.py
+OmniFish.bat                  Windows: double-click to open the GUI
+requirements.txt
+config/
+├── tail.yaml                 all settings (motor, motion, muscle model)
+└── 99-dynamixel-latency.rules   Linux only: udev rule for the USB latency
+omnifish/
+├── gui.py                    PyQt5 / pyqtgraph GUI           (python -m omnifish)
+├── run.py                    one run from the command line   (python -m omnifish.run)
+├── controller.py             the control loop (background thread)
+├── tail_motor.py             Dynamixel driver, serial port detection
+├── config.py                 default settings, config file loading, checks
+├── recording.py              CSV recorder and loaders
+├── cycles.py                 cycle cutting, JSON export, dataset loading
+├── gait_cycle_cut.py         OnlineGaitSegmenter (cycle cut rule)
+├── waveforms.py              sine, SO(2) CPG, cycle counter
+└── muscle_model.py           adaptive impedance (muscle) model
 ```
 
-The repository root is the colcon workspace. `build/`, `install/`, `log/` and `bags/` (recordings) are not tracked.
+Recordings go to `recordings/`, which is not tracked by git.
 
-## Requirements
+## Install (Windows)
 
-- Ubuntu 22.04 with ROS 2 Humble
-- Hardware: Dynamixel X-series servo with a U2D2 (or another FTDI USB adapter), at 1 Mbps on `/dev/ttyUSB0`
-- Packages:
-  ```bash
-  sudo apt install ros-humble-dynamixel-sdk ros-humble-rosbag2-py python3-pyqt5 python3-numpy python3-scipy
-  pip install --user pyqtgraph      # or: sudo apt install python3-pyqtgraph
-  ```
-- Serial port access:
-  ```bash
-  sudo usermod -aG dialout $USER    # then log out and in
-  ```
+1. Install **Python 3.10 or newer** from python.org. Tick *"Add python.exe to PATH"* in the installer.
+2. Get the code and install the packages. In a terminal (PowerShell or Command Prompt):
+   ```bat
+   git clone https://github.com/runjanna26/OmniFish-VISTEC.git OmniFish
+   cd OmniFish
+   python -m pip install -r requirements.txt
+   ```
+   If you prefer a virtual environment, run `python -m venv .venv` and `.venv\Scripts\activate` before the `pip install`.
+3. Plug in the U2D2. Windows installs the FTDI driver by itself, and the adapter appears as a COM port, for example `COM8`. You can check it in Device Manager under *Ports (COM & LPT)*.
 
-## Build
+On Linux, the same `pip install -r requirements.txt` works. Also add yourself to the `dialout` group once: `sudo usermod -aG dialout $USER`, then log out and in.
 
-```bash
-git clone git@github.com:runjanna26/OmniFish-VISTEC.git OmniFish
-cd OmniFish
-source /opt/ros/humble/setup.bash
-colcon build --symlink-install
-source install/setup.bash
-```
+## USB latency: needed for 100 Hz
 
-If `python3` on your PATH is not the system Python (for example pyenv or conda), build with the system one instead:
+The FTDI driver waits up to 16 ms before passing on each reply from the motor. That caps the loop at about 62 Hz. Set the wait to 1 ms once per computer and adapter:
 
-```bash
-PATH=/usr/bin:$PATH colcon build --symlink-install
-```
+- **Windows:**
+  1. In Device Manager, open *Ports (COM & LPT)*, then *USB Serial Port (COMx)*.
+  2. Go to *Port Settings*, then *Advanced…*.
+  3. Set **Latency Timer (msec) = 1** and click OK.
+  4. Unplug and replug the U2D2.
+- **Linux:** `echo 1 | sudo tee /sys/bus/usb-serial/devices/ttyUSB0/latency_timer`. To make it permanent, use the udev rule in `config/99-dynamixel-latency.rules`.
 
-## USB latency (needed for 100 Hz)
-
-The FTDI driver waits up to 16 ms before passing on each reply, which caps the control and recording loop at about 62 Hz. Set the wait to 1 ms.
-
-For this session only:
-
-```bash
-echo 1 | sudo tee /sys/bus/usb-serial/devices/ttyUSB0/latency_timer
-```
-
-Permanently, with the udev rule (unplug and replug the adapter afterwards):
-
-```bash
-sudo cp src/omnifish_control/config/99-dynamixel-latency.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules && sudo udevadm trigger
-```
-
-If the latency is still too high, the controller logs a warning at startup.
+If the latency is still above 1 ms when you connect, the program warns you and says how to fix it.
 
 ## Run
 
-### With the GUI (recommended)
+### GUI
 
-```bash
-ros2 launch omnifish_control gui.launch.py
+Double-click **`OmniFish.bat`**, or run:
+
+```bat
+python -m omnifish
 ```
 
-This starts the controller and the GUI. Closing the GUI shuts both down.
+1. **Connect.** The GUI connects at startup to the last port you used, or to the first U2D2 it finds (**Auto**). To use a different port, pick it in the **Port** list (or type it, e.g. `COM8`) and click **Connect**. If connecting fails, the bottom line says why: no adapter found, port in use, or motor not answering.
+2. **Set the motion and control:**
+   - Sine or CPG, with center, amplitude and frequency. Sliders have −/+ buttons for fine steps.
+   - Run length as **Duration** or **Cycles**.
+   - Control as **Position** or **Muscle model**, with a, b and β.
+   - **Advanced:** loop rate, torque constant, current limit and safety margin.
+3. **Start run / Stop.** The settings are read when a run starts, so changes made during a run apply from the next run. After every run, the tail returns to the center.
+4. **Recording:**
+   - With *Record each run automatically* ticked, each run is saved by itself. Otherwise use **Record** and **Stop recording**.
+   - The file name can be edited, or built automatically from the settings with **Auto**. It always ends with `_ddmmyyyy_hhmmss`.
+   - With *Also save cycles* ticked, the cycle JSON is written when the recording ends.
+5. **Live plots** show angle, velocity and current, plus K/D and torque in muscle mode. The time window is adjustable.
+6. **Compare recordings tab:**
+   - Plots the same sensor across several trials, over time or over the normalised cycle (0–100 %).
+   - Exports cycles to JSON.
 
-**Live control tab**
-- **Motion:**
-  - Sine or CPG, with center, amplitude and frequency. Sliders have −/+ buttons for fine steps.
-  - Run length as **Duration** or **Cycles**.
-  - Control as **Position** or **Muscle model** (with a, b and β).
-  - **Advanced:** loop rate, torque constant, current limit and safety margin.
-- **Start / Stop.** Start sends the current settings to the controller. **Apply only** sends them without starting a run. Settings are read when a run starts, so changes made during a run apply from the next run.
-- **Recording:**
-  - The file name can be edited, or built automatically from the settings with **Auto**. It always ends with `_ddmmyyyy_hhmmss`.
-  - Options: a CSV copy, cycle JSON export, and auto-record on Start.
-- **Live plots:** angle, velocity and current, plus K/D and torque in muscle mode. The time window is adjustable.
+The GUI saves your last settings, including the port, and restores them next time. They are stored in `%APPDATA%\omnifish\tail_gui.json` on Windows and `~/.config/omnifish/tail_gui.json` on Linux. **Reset to config file** goes back to `config/tail.yaml`.
 
-**Compare recordings tab**
-- Plots the same sensor across several trials, over time or over the normalised cycle (0–100 %).
-- Exports cycles to JSON.
+To use a different settings file: `python -m omnifish --config my_settings.yaml`.
 
-The GUI saves your last settings to `~/.config/omnifish/tail_gui.json` and restores them on the next start.
+### Command line (no GUI)
 
-### Without the GUI
+One run, recorded to CSV plus the cycle JSON, with the settings from `config/tail.yaml`:
 
-```bash
-ros2 launch omnifish_control tail.launch.py                                # controller only
-ros2 launch omnifish_control tail.launch.py mode:=cpg record:=true label:=water
-
-ros2 param set /tail_controller frequency_hz 0.5      # change settings between runs
-ros2 service call /tail/start std_srvs/srv/Trigger    # start one run
-ros2 service call /tail/stop  std_srvs/srv/Trigger    # stop early
+```bat
+python -m omnifish.run
+python -m omnifish.run --port COM8 --set frequency_hz=0.5 --set run_mode=cycles --set n_cycles=30
+python -m omnifish.run --label water --set control=muscle --set muscle_a=0.2 --set max_current_ma=300
+python -m omnifish.run --no-record
+python -m omnifish.run --help
 ```
 
-## ROS interface
+`--no-record` just moves the tail without saving anything. Press Ctrl+C to end a run early. The tail returns to the center and the recording is kept.
 
-| Name | Type | Description |
+## Settings (`config/tail.yaml`)
+
+| Setting | Default | Meaning |
 |---|---|---|
-| `/tail/samples` | `omnifish_interfaces/TailSample` | One message per control-loop step |
-| `/tail/running` | `std_msgs/Bool` (latched) | True while a run is in progress |
-| `/tail/start` | `std_srvs/Trigger` | Start one run; parameters are re-read |
-| `/tail/stop` | `std_srvs/Trigger` | End the current run |
-
-`TailSample` holds:
-- the run: time, mode, control (`position` or `muscle`), frequency, φ
-- the angles: target and actual
-- the motor readings: velocity (raw) and current (mA)
-- the muscle model's values: K, D, F, torque command (Nm) and goal current (mA). These are 0 in position control.
-
-## Parameters (`config/tail.yaml`)
-
-| Parameter | Default | Meaning |
-|---|---|---|
-| `device`, `baudrate`, `dxl_id` | `/dev/ttyUSB0`, 1000000, 1 | Serial port and servo |
+| `device` | `auto` | Serial port: `auto` (first U2D2 found), `COM8`, `/dev/ttyUSB0`, … |
+| `baudrate`, `dxl_id` | 1000000, 1 | Dynamixel bus |
 | `position_p_gain`, `position_d_gain` | 800, 3000 | Dynamixel PD gains (position control) |
 | `min_angle`, `max_angle` | 0, 180 | Angle scale: 0–4095 ticks ↔ 0–180° |
 | `mode` | `sine` | `sine` or `cpg` |
@@ -156,6 +129,8 @@ ros2 service call /tail/stop  std_srvs/srv/Trigger    # stop early
 | `safety_margin_deg` | 30 | A muscle run stops if the tail goes further than amplitude + this from the center |
 
 **The angle scale is not physical degrees.** The original setup maps the full 0–4095 range to 0–180°, so 1° on this scale is 2° at the shaft. The muscle model works in physical radians, rad/s and Nm.
+
+**Safety:** a run stops by itself if the motor stops answering, after 20 reads in a row (0.2 s at 100 Hz). This covers power loss or a loose cable. If the U2D2 is unplugged during a run, the run stops too. Plug it back in and click **Connect** again.
 
 ## Muscle model (impedance control)
 
@@ -176,10 +151,14 @@ During a muscle run the servo is in current mode. It returns to position mode at
 
 ## Recordings and training data
 
-Recordings go to `bags/<name>_ddmmyyyy_hhmmss/`:
-- `<name>_0.db3` and `metadata.yaml`: the rosbag2 bag of `/tail/samples`
-- `<name>.csv`: optional CSV copy
-- `<trial>_cycles.json`: gait cycles for NN training
+Each recording is a folder `recordings/<name>_ddmmyyyy_hhmmss/` that holds:
+- `<name>_ddmmyyyy_hhmmss.csv`: one row per control-loop step. Columns:
+  - time, target angle, actual angle, velocity (raw), current (mA), frequency, φ
+  - K, D, F, torque command, goal current
+  - a muscle flag
+- `<trial>_cycles.json`: the gait cycles for NN training.
+
+Recordings from the earlier ROS 2 version have the same layout plus a `.db3` bag file. They still open in the Compare tab, which reads their CSV.
 
 **How cycles are cut:**
 - **Rule:** a cycle starts at each rising zero-crossing of the commanded angle minus the center, using the `OnlineGaitSegmenter` rule. Values within 1 % of the amplitude count as zero.
@@ -189,15 +168,24 @@ Recordings go to `bags/<name>_ddmmyyyy_hhmmss/`:
   - always: `phase_pct, t_s, target_angle_deg, actual_angle_deg, velocity_rpm, current_ma`
   - added for recordings with impedance data: `stiffness_k, damping_d, feedforward_f, torque_cmd_nm, goal_current_ma`
 
-Loading for training:
+Loading for training (run Python from the repository folder, or add it to `PYTHONPATH`):
 
 ```python
-from omnifish_control.cycles import load_cycles, load_dataset
+from omnifish.cycles import load_cycles, load_dataset
 
-X, meta = load_cycles('bags/<recording>/<trial>_cycles.json')      # (n_cycles, 100, n_features)
+X, meta = load_cycles('recordings/<recording>/<trial>_cycles.json')   # (n_cycles, 100, n_features)
 
 # Every trial at once. Columns default to those that all files share.
-X, labels, trials, columns = load_dataset('bags/**/*_cycles.json')
+X, labels, trials, columns = load_dataset('recordings/**/*_cycles.json')
 ```
 
-The label is the first part of the trial name, before the first `_` (for example `air` or `water`). It comes from the GUI's Label field.
+The label is the first part of the trial name, before the first `_` (for example `air` or `water`). It comes from the GUI's Label field or `--label`.
+
+## Troubleshooting
+
+| Message | Cause |
+|---|---|
+| `no serial port found: is the U2D2 plugged in?` | The adapter isn't connected, or its driver isn't installed. |
+| `cannot open COM8: … PermissionError / Access is denied` | Another program is using the port: Dynamixel Wizard, another OmniFish window, or a serial monitor. |
+| `no answer from Dynamixel ID 1 … is the motor powered?` | The motor has no power, or its ID or baud rate differs from `config/tail.yaml`. |
+| `loop reached 62 Hz, below the 100 Hz target` | The USB latency timer is still 16 ms. See *USB latency* above. |

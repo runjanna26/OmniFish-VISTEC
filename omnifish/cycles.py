@@ -96,7 +96,7 @@ def safe_name(name):
 
 
 def cycles_json_path(recording_path, trial_name):
-    """<bag folder>/<trial>_cycles.json, or <trial>_cycles.json next to a loose CSV recording."""
+    """<recording folder>/<trial>_cycles.json, or <trial>_cycles.json next to a loose CSV recording."""
     recording_path = os.path.normpath(recording_path)
     if recording_path.endswith('.db3'):
         recording_path = os.path.dirname(recording_path)

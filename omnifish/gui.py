@@ -1,16 +1,15 @@
-"""Desktop GUI for the OmniFish tail controller (PyQt5 + pyqtgraph).
+"""Desktop GUI for the OmniFish tail (PyQt5 + pyqtgraph). Runs the tail itself - no ROS needed.
 
+- Connect to the Dynamixel (COM port picker, or auto-detect the U2D2)
 - Motion settings with sliders and fine -/+ steps; only the selected mode's settings are shown
 - Start / stop runs
-- Live plots of angle (target vs. actual), velocity and current, with adjustable time window
-- Record /tail/samples to a ROS bag (optionally also a CSV) under a file name you choose
+- Live plots of angle (target vs. actual), velocity, current and the muscle model's K, D, torque
+- Record runs to CSV under a file name you choose, cut them into cycles (JSON), compare trials
 
-Run:  ros2 launch omnifish_control gui.launch.py   (controller + GUI)
- or:  ros2 run omnifish_control tail_gui           (GUI only; needs tail_controller running)
+Run:  python -m omnifish            (or: python -m omnifish.gui --config my.yaml)
 """
+import argparse
 import collections
-import csv
-import glob
 import json
 import math
 import os
@@ -19,36 +18,19 @@ import signal
 import sys
 import threading
 import time
-from datetime import datetime
 
 import numpy as np
 import pyqtgraph as pg
-import rclpy
-import rosbag2_py
-from omnifish_interfaces.msg import TailSample
-
-from .cycles import cut_cycles, cycles_json_path, export_cycles
 from PyQt5 import QtCore, QtGui, QtWidgets
-from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
-from rcl_interfaces.srv import GetParameters, SetParameters
-from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
-from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile
-from rclpy.serialization import deserialize_message, serialize_message
-from std_msgs.msg import Bool
-from std_srvs.srv import Trigger
 
-CONTROLLER = 'tail_controller'
-SAMPLES_TOPIC = '/tail/samples'
+from .config import DEFAULT_CONFIG, DEFAULT_RECORDING_DIR, MOTION_DEFAULTS, MOTOR_DEFAULTS, load_config
+from .controller import TailController, print_log
+from .cycles import cut_cycles, cycles_json_path, export_cycles
+from .recording import Recorder, is_recording, load_trials, stamped
+from .tail_motor import list_serial_ports
+
 VELOCITY_RPM_PER_UNIT = 0.229
 PLOT_WINDOWS_S = (2, 5, 10, 20, 30)
-CSV_HEADER = ['Time (s)', 'Target Angle (deg)', 'Actual Angle (deg)', 'Velocity (raw)',
-              'Current (mA)', 'Frequency (Hz)', 'phi (rad/step)',
-              # impedance (muscle model); 0 in position control
-              'Stiffness K (Nm/rad)', 'Damping D (Nm s/rad)', 'Feedforward F (Nm)', 'Torque cmd (Nm)',
-              'Goal current (mA)', 'Muscle control (1/0)']
-DATA_COLUMNS = 10   # loaded trials: t, target, actual, velocity_raw, current, K, D, F, tau, goal_current
-
 # ---- theme (light)
 BG, CARD, FIELD, BORDER = '#f4f6f9', '#ffffff', '#f8fafc', '#e2e8f0'
 TEXT, MUTED, DIM = '#0f172a', '#64748b', '#a3aebf'
@@ -77,6 +59,10 @@ QLineEdit, QDoubleSpinBox, QSpinBox {{
     background: {CARD}; border: 1px solid {BORDER}; border-radius: 8px; padding: 5px 8px;
     selection-background-color: {ACCENT}; selection-color: white; }}
 QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus {{ border-color: {ACCENT}; }}
+QComboBox {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 8px; padding: 5px 8px; }}
+QComboBox:focus {{ border-color: {ACCENT}; }}
+QComboBox QAbstractItemView {{ background: {CARD}; border: 1px solid {BORDER};
+    selection-background-color: {ACCENT_SOFT}; selection-color: {TEXT}; }}
 QPushButton {{ background: {CARD}; border: 1px solid {BORDER}; border-radius: 8px; padding: 7px 14px; }}
 QPushButton:hover {{ background: {HOVER}; }}
 QPushButton:pressed {{ background: {PRESSED}; }}
@@ -133,176 +119,48 @@ QToolTip {{ background: {TEXT}; color: white; border: none; padding: 5px 8px; bo
 """
 
 
-STAMP_FORMAT = '%d%m%Y_%H%M%S'   # ddmmyyyy_hhmmss
-SETTINGS_PATH = os.path.join(os.path.expanduser('~'), '.config', 'omnifish', 'tail_gui.json')
+def _settings_path():
+    if sys.platform.startswith('win'):
+        base = os.environ.get('APPDATA') or os.path.expanduser('~')
+    else:
+        base = os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config')
+    return os.path.join(base, 'omnifish', 'tail_gui.json')
 
 
-def stamped(name, when=None):
-    """water_sine_amp30 -> water_sine_amp30_03122026_211530"""
-    return f'{name}_{(when or datetime.now()).strftime(STAMP_FORMAT)}'
+SETTINGS_PATH = _settings_path()
 
 
-def unique_path(path):
-    """name -> name, then name_1, name_2, ... if it already exists"""
-    candidate, n = path, 1
-    while os.path.exists(candidate):
-        candidate = f'{path}_{n}'
-        n += 1
-    return candidate
+# ================================================================ link to the controller
+class LiveState:
+    """What the controller thread reports, read by the Qt thread every frame."""
 
-
-# ================================================================ recording
-class Recorder:
-    """Writes /tail/samples to a ROS bag folder (and optionally a CSV inside it)."""
-
-    def __init__(self):
-        self._lock = threading.Lock()
-        self._writer = None
-        self._csv_file = None
-        self._csv = None
-        self.path = None
-        self.count = 0
-        self.auto = False          # started by "record each run" -> stopped when the run ends
-        self.started_at = 0.0
-
-    @property
-    def active(self):
-        return self._writer is not None
-
-    def start(self, folder, name, save_csv, auto=False):
-        name = name.strip()
-        if not name:
-            raise ValueError('file name is empty')
-        if '/' in name or '\\' in name or name in ('.', '..'):
-            raise ValueError('file name must not contain / or \\')
-        if self.active:
-            raise RuntimeError('already recording')
-        folder = os.path.expanduser(folder.strip() or '.')
-        os.makedirs(folder, exist_ok=True)
-        path = unique_path(os.path.join(folder, stamped(name)))   # time the recording starts
-
-        writer = rosbag2_py.SequentialWriter()
-        writer.open(rosbag2_py.StorageOptions(uri=path, storage_id='sqlite3'),
-                    rosbag2_py.ConverterOptions('', ''))
-        writer.create_topic(rosbag2_py.TopicMetadata(
-            name=SAMPLES_TOPIC, type='omnifish_interfaces/msg/TailSample', serialization_format='cdr'))
-        csv_file = csv_writer = None
-        if save_csv:
-            csv_file = open(os.path.join(path, os.path.basename(path) + '.csv'), 'w', newline='')
-            csv_writer = csv.writer(csv_file)
-            csv_writer.writerow(CSV_HEADER)
-
-        with self._lock:
-            self._writer, self._csv_file, self._csv = writer, csv_file, csv_writer
-            self.path, self.count, self.auto, self.started_at = path, 0, auto, time.monotonic()
-        return path
-
-    def write(self, msg):
-        with self._lock:
-            if self._writer is None:
-                return
-            stamp_ns = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
-            self._writer.write(SAMPLES_TOPIC, serialize_message(msg), stamp_ns)
-            if self._csv is not None:
-                self._csv.writerow([f'{v:.4f}' for v in (
-                    msg.t, msg.target_angle_deg, msg.actual_angle_deg, msg.velocity_raw,
-                    msg.current_ma, msg.frequency_hz, msg.phi)] +
-                    [f'{v:.6g}' for v in (msg.stiffness_k, msg.damping_d, msg.feedforward_f,
-                                          msg.torque_cmd_nm, msg.goal_current_ma)] +
-                    ['1' if msg.control == 'muscle' else '0'])
-            self.count += 1
-
-    def stop(self):
-        with self._lock:
-            writer, csv_file = self._writer, self._csv_file
-            path, count = self.path, self.count
-            self._writer = self._csv_file = self._csv = None
-            self.auto = False
-        if writer is not None:
-            writer.close()
-        if csv_file is not None:
-            csv_file.close()
-        return path, count
-
-
-# ================================================================ ROS side
-def _param_value(value):
-    return {ParameterType.PARAMETER_DOUBLE: value.double_value,
-            ParameterType.PARAMETER_INTEGER: value.integer_value,
-            ParameterType.PARAMETER_STRING: value.string_value,
-            ParameterType.PARAMETER_BOOL: value.bool_value}.get(value.type)
-
-
-class GuiNode(Node):
     def __init__(self, recorder):
-        super().__init__('tail_gui')
         self.recorder = recorder
-        self.samples = collections.deque(maxlen=60_000)   # (t, target, actual, velocity_rpm, current_mA)
+        self.samples = collections.deque(maxlen=60_000)   # (t, target, actual, velocity_rpm, current_mA, K, D, F, tau)
         self.latest = None
         self.sample_count = 0
         self.running = False
         self.events = queue.Queue()                        # read by the Qt thread
 
-        self.create_subscription(TailSample, SAMPLES_TOPIC, self._on_sample, 1000)
-        latched = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
-        self.create_subscription(Bool, '/tail/running', self._on_running, latched)
-
-        self.start_client = self.create_client(Trigger, '/tail/start')
-        self.stop_client = self.create_client(Trigger, '/tail/stop')
-        self.set_client = self.create_client(SetParameters, f'/{CONTROLLER}/set_parameters')
-        self.get_client = self.create_client(GetParameters, f'/{CONTROLLER}/get_parameters')
-
-    def _on_sample(self, msg):
-        self.recorder.write(msg)
-        self.samples.append((msg.t, msg.target_angle_deg, msg.actual_angle_deg,
-                             msg.velocity_raw * VELOCITY_RPM_PER_UNIT, msg.current_ma,
-                             msg.stiffness_k, msg.damping_d, msg.feedforward_f, msg.torque_cmd_nm))
-        self.latest = msg
+    # controller callbacks (controller thread)
+    def on_sample(self, s):
+        self.recorder.write(s)
+        self.samples.append((s.t, s.target_angle_deg, s.actual_angle_deg,
+                             s.velocity_raw * VELOCITY_RPM_PER_UNIT, s.current_ma,
+                             s.stiffness_k, s.damping_d, s.feedforward_f, s.torque_cmd_nm))
+        self.latest = s
         self.sample_count += 1
 
-    def _on_running(self, msg):
-        if msg.data and not self.running:
+    def on_running(self, running):
+        if running:
             self.samples.clear()
-        self.running = msg.data
-        self.events.put(('running', msg.data))
+            self.latest = None
+        self.running = running
+        self.events.put(('running', running))
 
-    def connected(self):
-        return self.start_client.service_is_ready()
-
-    def call(self, client, request, timeout=3.0):
-        """Blocking service call; use from a worker thread (the executor spins elsewhere)."""
-        if not client.wait_for_service(timeout_sec=timeout):
-            raise RuntimeError('tail_controller is not running')
-        future = client.call_async(request)
-        deadline = time.monotonic() + timeout
-        while not future.done():
-            if time.monotonic() > deadline:
-                raise RuntimeError('no answer from tail_controller')
-            time.sleep(0.01)
-        return future.result()
-
-    def get_params(self, names):
-        response = self.call(self.get_client, GetParameters.Request(names=names))
-        return {n: _param_value(v) for n, v in zip(names, response.values)}
-
-    def set_params(self, values):
-        params = []
-        for name, value in values.items():
-            if isinstance(value, str):
-                pv = ParameterValue(type=ParameterType.PARAMETER_STRING, string_value=value)
-            else:
-                pv = ParameterValue(type=ParameterType.PARAMETER_DOUBLE, double_value=float(value))
-            params.append(Parameter(name=name, value=pv))
-        response = self.call(self.set_client, SetParameters.Request(parameters=params))
-        failed = [f'{p.name}: {r.reason}' for p, r in zip(params, response.results) if not r.successful]
-        if failed:
-            raise RuntimeError('; '.join(failed))
-
-    def trigger(self, client):
-        response = self.call(client, Trigger.Request())
-        if not response.success:
-            raise RuntimeError(response.message)
-        return response.message
+    def on_log(self, level, text):
+        print_log(level, text)
+        self.events.put(('log', level, text))
 
 
 # ================================================================ widgets
@@ -468,78 +326,6 @@ SENSORS = [  # key, button text, axis label, extractor
 ]
 
 
-def _read_csv(path):
-    """Reads the GUI's CSVs and the old controller scripts' CSVs (first 5 columns are the same;
-    GUI CSVs with impedance have K, D, F, tau, goal current in columns 8-12)."""
-    rows = []
-    with open(path) as f:
-        for line in f:
-            parts = line.strip().split(',')
-            if len(parts) < 5:
-                continue
-            try:
-                values = [float(x) for x in parts[:12]]
-            except ValueError:
-                continue   # header / comment line
-            impedance = values[7:12] if len(values) >= 12 else [np.nan] * 5
-            rows.append(values[:5] + impedance)
-    return np.array(rows, dtype=float).reshape(-1, DATA_COLUMNS)
-
-
-def _read_bag(path):
-    reader = rosbag2_py.SequentialReader()
-    reader.open(rosbag2_py.StorageOptions(uri=path, storage_id='sqlite3'),
-                rosbag2_py.ConverterOptions('cdr', 'cdr'))
-    rows, unreadable = [], 0
-    while reader.has_next():
-        topic, raw, _ = reader.read_next()
-        if topic != SAMPLES_TOPIC:
-            continue
-        try:
-            m = deserialize_message(raw, TailSample)
-        except Exception:
-            unreadable += 1      # recorded with an older TailSample (before the impedance fields)
-            continue
-        rows.append((m.t, m.target_angle_deg, m.actual_angle_deg, m.velocity_raw, m.current_ma,
-                     m.stiffness_k, m.damping_d, m.feedforward_f, m.torque_cmd_nm, m.goal_current_ma))
-    if unreadable and not rows:
-        raise ValueError('bag uses an older message format and has no CSV next to it')
-    return np.array(rows, dtype=float).reshape(-1, DATA_COLUMNS)
-
-
-def is_recording(path):
-    if os.path.isdir(path):
-        return os.path.exists(os.path.join(path, 'metadata.yaml')) or bool(glob.glob(os.path.join(path, '*.csv')))
-    return path.endswith('.csv') or path.endswith('.db3')
-
-
-def load_trials(path):
-    """Returns [(name, data)] for a bag folder, a .db3 file or a CSV. A recording that holds
-    several runs (time restarts at 0, e.g. from `ros2 bag record`) is split into one trial per run."""
-    path = os.path.normpath(path)
-    if path.endswith('.db3'):
-        path = os.path.dirname(path)
-    if os.path.isdir(path):
-        name = os.path.basename(path)
-        csvs = sorted(glob.glob(os.path.join(path, '*.csv')))
-        if csvs:
-            data = _read_csv(csvs[0])          # same samples as the bag, much faster to read
-        elif os.path.exists(os.path.join(path, 'metadata.yaml')):
-            data = _read_bag(path)
-        else:
-            raise ValueError(f'{path} is not a recording')
-    else:
-        name = os.path.splitext(os.path.basename(path))[0]
-        data = _read_csv(path)
-    if len(data) == 0:
-        raise ValueError(f'{name}: no samples')
-    restarts = np.where(np.diff(data[:, 0]) < 0)[0] + 1
-    parts = np.split(data, restarts)
-    if len(parts) == 1:
-        return [(name, data)]
-    return [(f'{name} · run {i + 1}', part) for i, part in enumerate(parts) if len(part)]
-
-
 def _dot_icon(color):
     pixmap = QtGui.QPixmap(14, 14)
     pixmap.fill(QtCore.Qt.transparent)
@@ -583,7 +369,7 @@ class ComparePage(QtWidgets.QWidget):
         row = QtWidgets.QHBoxLayout()
         row.setSpacing(6)
         for text, tip, slot in (('Scan folder', 'Load every recording in the recording folder', self.scan_folder),
-                                ('Add…', 'Add CSV files or bag folders', self.add_dialog)):
+                                ('Add…', 'Add CSV files or recording folders', self.add_dialog)):
             button = QtWidgets.QPushButton(text)
             button.setToolTip(tip)
             button.clicked.connect(slot)
@@ -763,7 +549,7 @@ class ComparePage(QtWidgets.QWidget):
         start = self.folder_getter()
         menu = QtWidgets.QMenu(self)
         files = menu.addAction('CSV files…')
-        folder = menu.addAction('Bag folder…')
+        folder = menu.addAction('Recording folder…')
         choice = menu.exec_(QtGui.QCursor.pos())
         if choice is files:
             paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, 'Add CSV recordings', start, 'CSV (*.csv)')
@@ -929,10 +715,11 @@ class ComparePage(QtWidgets.QWidget):
 
 # ================================================================ main window
 class MainWindow(QtWidgets.QMainWindow):
-    def __init__(self, node, recorder):
+    def __init__(self, controller, state, recorder, config, config_path=None):
         super().__init__()
-        self.node, self.recorder = node, recorder
-        self.was_connected = False
+        self.controller, self.state, self.recorder = controller, state, recorder
+        self.config, self.config_path = config, config_path
+        self.connecting = False
         self.last_auto_name = None
         self.rate_counter = (time.monotonic(), 0)
         self.loop_rate = 0.0
@@ -975,17 +762,38 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_mode('sine')
         self._set_run_mode('duration')
         self._set_control('position')
+        self._apply_config(self.config)            # config/tail.yaml ...
         self._auto_name()
-        self.restored = self._restore_settings()   # last session's settings, if any
+        if not self._restore_settings():           # ... then the last session's settings, if any
+            self._say(f'Settings from {self.config_path or "the built-in defaults"}')
+        self.refresh_ports(select=self._saved_port)
 
         self.timer = QtCore.QTimer(self)
         self.timer.timeout.connect(self._tick)
         self.timer.start(33)
+        QtCore.QTimer.singleShot(300, self.connect_clicked)   # try the saved / auto-detected port at once
 
     # ------------------------------------------------------------ layout
     def _build_header(self):
         row = QtWidgets.QHBoxLayout()
         row.addWidget(label('OmniFish Tail', 'appTitle'))
+        row.addSpacing(24)
+        row.addWidget(label('Port', 'muted'))
+        self.port_combo = QtWidgets.QComboBox()
+        self.port_combo.setMinimumWidth(240)
+        self.port_combo.setEditable(True)               # a port that is not listed can be typed in
+        self.port_combo.setInsertPolicy(QtWidgets.QComboBox.NoInsert)
+        self.port_combo.setToolTip('Serial port of the U2D2. Auto = the first FTDI adapter found')
+        row.addWidget(self.port_combo)
+        refresh = QtWidgets.QPushButton('⟳')
+        refresh.setObjectName('icon')
+        refresh.setToolTip('Look for serial ports again')
+        refresh.clicked.connect(lambda: self.refresh_ports(select=self._port()))
+        row.addWidget(refresh)
+        self.connect_button = QtWidgets.QPushButton('Connect')
+        self.connect_button.setCursor(QtCore.Qt.PointingHandCursor)
+        self.connect_button.clicked.connect(self._connect_toggle)
+        row.addWidget(self.connect_button)
         row.addStretch()
         self.conn_pill = label('', 'pill')
         self.run_pill = label('', 'pill')
@@ -1173,20 +981,13 @@ class MainWindow(QtWidgets.QMainWindow):
         buttons.addWidget(self.stop_button, 1)
         layout.addSpacing(4)
         layout.addLayout(buttons)
-        self.apply_button = QtWidgets.QPushButton('Apply only')
-        self.apply_button.setToolTip('Send these settings to tail_controller without starting a run')
-        self.apply_button.setObjectName('link')
-        self.apply_button.setCursor(QtCore.Qt.PointingHandCursor)
-        self.apply_button.clicked.connect(self.apply_clicked)
-        reset = QtWidgets.QPushButton('Reset to config')
+        reset = QtWidgets.QPushButton('Reset to config file')
         reset.setObjectName('link')
         reset.setCursor(QtCore.Qt.PointingHandCursor)
-        reset.setToolTip('Replace these settings with the ones tail_controller has (tail.yaml)')
-        reset.clicked.connect(self._load_params)
+        reset.setToolTip(f'Replace these settings with the ones in {self.config_path or "the built-in defaults"}')
+        reset.clicked.connect(self._reset_to_config)
         links = QtWidgets.QHBoxLayout()
         links.addStretch()
-        links.addWidget(self.apply_button)
-        links.addSpacing(18)
         links.addWidget(reset)
         links.addStretch()
         layout.addLayout(links)
@@ -1225,7 +1026,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.label_edit = QtWidgets.QLineEdit('air')
         self.label_edit.setFixedWidth(90)
         self.label_edit.textChanged.connect(self._follow_auto_name)
-        self.folder_edit = QtWidgets.QLineEdit(os.path.join(os.getcwd(), 'bags'))
+        self.folder_edit = QtWidgets.QLineEdit(DEFAULT_RECORDING_DIR)
         self.folder_edit.setToolTip(self.folder_edit.text())
         self.folder_edit.textChanged.connect(self.folder_edit.setToolTip)
         browse = QtWidgets.QPushButton('…')
@@ -1240,8 +1041,6 @@ class MainWindow(QtWidgets.QMainWindow):
         grid.addLayout(folder_row, 1, 1)
         layout.addLayout(grid)
 
-        self.csv_check = QtWidgets.QCheckBox('Also save CSV')
-        self.csv_check.setChecked(True)
         self.auto_record_check = QtWidgets.QCheckBox('Record each run automatically')
         self.auto_record_check.setToolTip('Start run opens a new file; it closes when the run ends')
         self.auto_record_check.setChecked(True)
@@ -1249,7 +1048,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.cycles_check.setToolTip('When a recording ends, cut it into tail-beat cycles and write them all to '
                                      '<recording>/<name>_cycles.json (points per cycle: see the Compare tab)')
         self.cycles_check.setChecked(True)
-        layout.addWidget(self.csv_check)
         layout.addWidget(self.cycles_check)
         layout.addWidget(self.auto_record_check)
 
@@ -1427,7 +1225,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._follow_auto_name()
 
     def _collect(self):
-        values = dict(mode=self._mode(), center_angle=self.center.value(),
+        values = dict(MOTION_DEFAULTS)
+        values.update(mode=self._mode(), center_angle=self.center.value(),
                       amplitude_deg=self.amplitude.value(), run_mode=self._run_mode(),
                       duration_s=self.duration.value(), n_cycles=int(self.n_cycles.value()),
                       control_rate_hz=self.control_rate.value(), control=self._control(),
@@ -1442,49 +1241,38 @@ class MainWindow(QtWidgets.QMainWindow):
                           cpg_rate_hz=self.cpg_rate.value())
         return values
 
-    def _load_params(self):
-        names = ['mode', 'center_angle', 'amplitude_deg', 'frequency_hz', 'cpg_phi', 'cpg_alpha',
-                 'cpg_rate_hz', 'run_mode', 'duration_s', 'n_cycles', 'control_rate_hz', 'control',
-                 'muscle_a', 'muscle_b', 'muscle_beta', 'torque_constant_nm_per_a', 'max_current_ma',
-                 'safety_margin_deg']
+    def _apply_config(self, values):
+        """Put settings (config file names, see config.py) into the widgets."""
+        if values.get('run_mode') in ('duration', 'cycles'):
+            self._set_run_mode(values['run_mode'])
+        if values.get('control') in ('position', 'muscle'):
+            self._set_control(values['control'])
+        for key, widget in (('center_angle', self.center), ('amplitude_deg', self.amplitude),
+                            ('frequency_hz', self.frequency), ('duration_s', self.duration),
+                            ('n_cycles', self.n_cycles), ('muscle_a', self.muscle_a),
+                            ('muscle_b', self.muscle_b), ('muscle_beta', self.muscle_beta)):
+            if values.get(key) is not None:
+                widget.set_value(float(values[key]))
+        for key, widget in (('torque_constant_nm_per_a', self.torque_constant),
+                            ('max_current_ma', self.max_current), ('safety_margin_deg', self.safety_margin),
+                            ('cpg_alpha', self.cpg_alpha), ('cpg_rate_hz', self.cpg_rate),
+                            ('control_rate_hz', self.control_rate)):
+            if values.get(key) is not None:
+                widget.setValue(float(values[key]))
+        if values.get('cpg_phi') is not None:
+            self.cpg_frequency.set_value(float(values['cpg_phi']) * self.cpg_rate.value() / (2 * math.pi))
+        if values.get('mode') in ('sine', 'cpg'):
+            self._set_mode(values['mode'])
 
-        def done(values, error):
-            if error:
-                return self._say(f'Could not read controller settings: {error}', error=True)
-            if values.get('run_mode') in ('duration', 'cycles'):
-                self._set_run_mode(values['run_mode'])
-            if values.get('control') in ('position', 'muscle'):
-                self._set_control(values['control'])
-            for key, widget in (('center_angle', self.center), ('amplitude_deg', self.amplitude),
-                                ('frequency_hz', self.frequency), ('duration_s', self.duration),
-                                ('n_cycles', self.n_cycles), ('muscle_a', self.muscle_a),
-                                ('muscle_b', self.muscle_b), ('muscle_beta', self.muscle_beta)):
-                if values.get(key) is not None:
-                    widget.set_value(float(values[key]))
-            for key, widget in (('torque_constant_nm_per_a', self.torque_constant),
-                                ('max_current_ma', self.max_current), ('safety_margin_deg', self.safety_margin)):
-                if values.get(key) is not None:
-                    widget.setValue(float(values[key]))
-            for key, widget in (('cpg_alpha', self.cpg_alpha), ('cpg_rate_hz', self.cpg_rate),
-                                ('control_rate_hz', self.control_rate)):
-                if values.get(key) is not None:
-                    widget.setValue(float(values[key]))
-            if values.get('cpg_phi') is not None:
-                self.cpg_frequency.set_value(float(values['cpg_phi']) * self.cpg_rate.value() / (2 * math.pi))
-            if values.get('mode') in ('sine', 'cpg'):
-                self._set_mode(values['mode'])
-            self._auto_name()
-            self.save_settings()
-            self._say('Settings loaded from tail_controller')
-        self._in_background(lambda: self.node.get_params(names), done)
-
-    def _push_settings(self):
-        """After a restore the GUI is the source of truth: send its settings to the controller."""
-        values = self._collect()
-        self._in_background(
-            lambda: self.node.set_params(values),
-            lambda _, err: self._say(f'Could not send saved settings to tail_controller: {err}', True) if err
-            else self._say('Restored your last settings and sent them to tail_controller'))
+    def _reset_to_config(self):
+        try:
+            self.config = load_config(self.config_path)
+        except Exception as error:
+            return self._say(f'Could not read the config file: {error}', error=True)
+        self._apply_config(self.config)
+        self._auto_name()
+        self.save_settings()
+        self._say(f'Settings reset to {self.config_path or "the built-in defaults"}')
 
     # ------------------------------------------------------------ remembered settings
     def _settings(self):
@@ -1500,9 +1288,10 @@ class MainWindow(QtWidgets.QMainWindow):
             muscle_beta=self.muscle_beta.value(), torque_constant_nm_per_a=self.torque_constant.value(),
             max_current_ma=self.max_current.value(), safety_margin_deg=self.safety_margin.value(),
             plot_chips={name: chip.isChecked() for name, chip in self.plot_chips.items()},
+            port=self._port(),
             label=self.label_edit.text(), folder=self.folder_edit.text(),
             name=name, name_is_auto=(name == self.last_auto_name),
-            save_csv=self.csv_check.isChecked(), auto_record=self.auto_record_check.isChecked(),
+            auto_record=self.auto_record_check.isChecked(),
             save_cycles=self.cycles_check.isChecked(), cycle_points=self.compare.points_spin.value(),
             compare_view=self.compare.view, compare_sensor=self.compare.sensor,
             plot_window=self.plot_window, advanced_open=self.advanced_toggle.isChecked(),
@@ -1513,18 +1302,20 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
             tmp = SETTINGS_PATH + '.tmp'
-            with open(tmp, 'w') as f:
+            with open(tmp, 'w', encoding='utf-8') as f:
                 json.dump(self._settings(), f, indent=2)
             os.replace(tmp, SETTINGS_PATH)      # never leave a half-written file
         except OSError as error:
             self._say(f'Could not save settings: {error}', error=True)
 
     def _restore_settings(self):
+        self._saved_port = self.config.get('device', 'auto')
         try:
-            with open(SETTINGS_PATH) as f:
+            with open(SETTINGS_PATH, encoding='utf-8') as f:
                 s = json.load(f)
         except (OSError, ValueError):
             return False
+        self._saved_port = s.get('port') or self._saved_port
         try:
             for key, widget in (('center_angle', self.center), ('amplitude_deg', self.amplitude),
                                 ('frequency_hz', self.frequency), ('cpg_frequency_hz', self.cpg_frequency),
@@ -1547,8 +1338,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if s.get('mode') in ('sine', 'cpg'):
                 self._set_mode(s['mode'])
             self.label_edit.setText(s.get('label', self.label_edit.text()))
-            self.folder_edit.setText(s.get('folder', self.folder_edit.text()))
-            self.csv_check.setChecked(bool(s.get('save_csv', True)))
+            folder = s.get('folder') or self.folder_edit.text()
+            if not os.path.isdir(folder) and not os.path.isdir(os.path.dirname(folder) or '.'):
+                folder = DEFAULT_RECORDING_DIR     # e.g. a Linux path in settings copied to Windows
+            self.folder_edit.setText(folder)
             self.auto_record_check.setChecked(bool(s.get('auto_record', True)))
             self.cycles_check.setChecked(bool(s.get('save_cycles', True)))
             self.compare.points_spin.setValue(int(s.get('cycle_points', 100)))
@@ -1609,51 +1402,84 @@ class MainWindow(QtWidgets.QMainWindow):
                 result, error = job(), None
             except Exception as exc:
                 result, error = None, exc
-            self.node.events.put(('done', on_done, result, error))
+            self.state.events.put(('done', on_done, result, error))
         threading.Thread(target=worker, daemon=True).start()
 
-    def apply_clicked(self):
-        self.save_settings()
-        values = self._collect()
-        self._say('Applying…')
-        self._in_background(lambda: self.node.set_params(values),
-                            lambda _, err: self._say(f'Could not apply: {err}', True) if err
-                            else self._say('Settings applied'))
+    # ---- serial port / connection
+    def _port(self):
+        """The chosen port: a listed one, or whatever was typed (e.g. COM12)."""
+        text = self.port_combo.currentText().strip()
+        index = self.port_combo.currentIndex()
+        if index >= 0 and text == self.port_combo.itemText(index):
+            return self.port_combo.itemData(index) or 'auto'
+        return text.split(' ')[0] if text else 'auto'
 
+    def refresh_ports(self, select=None):
+        try:
+            ports = list_serial_ports()
+        except Exception:
+            ports = []
+        self.port_combo.blockSignals(True)
+        self.port_combo.clear()
+        self.port_combo.addItem('Auto (U2D2)', 'auto')
+        for device, description in ports:
+            self.port_combo.addItem(f'{device} · {description}' if description != device else device, device)
+        if select and select != 'auto' and self.port_combo.findData(select) < 0:
+            self.port_combo.addItem(f'{select} (not found)', select)
+        index = self.port_combo.findData(select or 'auto')
+        self.port_combo.setCurrentIndex(max(index, 0))
+        self.port_combo.blockSignals(False)
+
+    def _connect_toggle(self):
+        if self.controller.connected:
+            self.controller.disconnect()
+            self._say('Disconnected (motor torque off)')
+        else:
+            self.connect_clicked()
+
+    def connect_clicked(self):
+        if self.connecting or self.controller.connected:
+            return
+        self.connecting = True
+        port = self._port()
+        motor_cfg = {k: self.config.get(k, v) for k, v in MOTOR_DEFAULTS.items()}
+        center = self.center.value()
+        self._say(f'Connecting to {port}…')
+
+        def done(message, error):
+            self.connecting = False
+            if error:
+                return self._say(f'Could not connect: {error}', error=True)
+            self._say(message)
+            self.refresh_ports(select=self.controller.device)
+            self.save_settings()
+        self._in_background(lambda: self.controller.connect(port, motor_cfg, center), done)
+
+    # ---- runs
     def start_clicked(self):
         self.save_settings()
         values = self._collect()
         auto = self.auto_record_check.isChecked() and not self.recorder.active
-        folder, name, save_csv = self.folder_edit.text(), self.name_edit.text(), self.csv_check.isChecked()
-        self.start_button.setEnabled(False)
-
-        def job():
-            self.node.set_params(values)
-            path = self.recorder.start(folder, name, save_csv, auto=True) if auto else None
-            try:
-                message = self.node.trigger(self.node.start_client)
-            except Exception:
-                if path:
-                    self.recorder.stop()
-                raise
-            return message, path
-
-        def done(result, error):
-            if error:
-                return self._say(f'Could not start: {error}', error=True)
-            message, path = result
-            self._say(message + (f'   ·   recording to {path}' if path else ''))
-        self._in_background(job, done)
+        path = None
+        try:
+            if auto:
+                path = self.recorder.start(self.folder_edit.text(), self.name_edit.text(), auto=True)
+            message = self.controller.start(values)
+        except Exception as error:
+            if path:
+                self.recorder.stop()
+                _remove_empty_recording(path)
+            return self._say(f'Could not start: {error}', error=True)
+        self._say(message + (f'   ·   recording to {path}' if path else ''))
 
     def stop_clicked(self):
-        self._in_background(lambda: self.node.trigger(self.node.stop_client),
-                            lambda msg, err: self._say(f'Stop: {err}', True) if err else self._say(msg))
+        self._say('Stopping…' if self.controller.stop() else 'No run in progress')
 
     def record_clicked(self):
         if self.recorder.active:
             return self._finish_recording()
         try:
-            path = self.recorder.start(self.folder_edit.text(), self.name_edit.text(), self.csv_check.isChecked())
+            path = self.recorder.start(self.folder_edit.text(), self.name_edit.text())
             self._say(f'Recording to {path}')
         except Exception as error:
             self._say(f'Could not record: {error}', error=True)
@@ -1675,24 +1501,22 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # ------------------------------------------------------------ periodic update
     def _tick(self):
-        if not rclpy.ok():
-            return self.close()
         while True:
             try:
-                event = self.node.events.get_nowait()
+                event = self.state.events.get_nowait()
             except queue.Empty:
                 break
             if event[0] == 'running' and not event[1] and self.recorder.active and self.recorder.auto:
                 self._finish_recording()
+            elif event[0] == 'log' and event[1] != 'info':
+                self._say(event[2], error=True)   # warnings and errors (run aborted, slow loop, ...)
+            elif event[0] == 'log' and event[2].startswith('run finished'):
+                self._say(event[2])
             elif event[0] == 'done':
                 _, callback, result, error = event
                 callback(result, error)
 
-        connected = self.node.connected()
-        if connected and not self.was_connected:
-            # restored settings win over the controller's; otherwise start from the controller's
-            self._push_settings() if self.restored else self._load_params()
-        self.was_connected = connected
+        connected = self.controller.connected
         self._refresh_status(connected)
         self._refresh_tiles()
         self._refresh_plots()
@@ -1702,10 +1526,16 @@ class MainWindow(QtWidgets.QMainWindow):
         return f'<span style="color:{color}">●</span>&nbsp;&nbsp;{text}'
 
     def _refresh_status(self, connected):
-        self.conn_pill.setText(self._pill(GREEN if connected else RED,
-                                          'Controller connected' if connected else 'Controller offline'))
-        running = self.node.running and connected
-        latest = self.node.latest
+        if connected:
+            text = f'Motor {self.controller.motor.model_name} on {self.controller.device}'
+        else:
+            text = 'Connecting…' if self.connecting else 'Motor not connected'
+        self.conn_pill.setText(self._pill(GREEN if connected else (ORANGE if self.connecting else RED), text))
+        self.connect_button.setText('Disconnect' if connected else 'Connect')
+        running = self.state.running
+        self.connect_button.setEnabled(not self.connecting and not running)
+        self.port_combo.setEnabled(not connected and not self.connecting)
+        latest = self.state.latest
         if running and latest is not None:
             if self._run_mode() == 'cycles':
                 text = (f'Running {latest.mode}{" · muscle" if latest.control == "muscle" else ""} · '
@@ -1742,10 +1572,10 @@ class MainWindow(QtWidgets.QMainWindow):
         now = time.monotonic()
         t_prev, n_prev = self.rate_counter
         if now - t_prev >= 1.0:
-            self.loop_rate = (self.node.sample_count - n_prev) / (now - t_prev)
-            self.rate_counter = (now, self.node.sample_count)
+            self.loop_rate = (self.state.sample_count - n_prev) / (now - t_prev)
+            self.rate_counter = (now, self.state.sample_count)
         self.tiles['rate'].set(f'{self.loop_rate:.0f} Hz')
-        msg = self.node.latest
+        msg = self.state.latest
         if msg is None:
             return
         self.tiles['actual'].set(f'{msg.actual_angle_deg:.1f}°')
@@ -1760,7 +1590,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _refresh_plots(self):
         if self.tabs.currentIndex() != 0:   # live plots are hidden on the Compare tab
             return
-        samples = self.node.samples
+        samples = list(self.state.samples)      # snapshot: the controller thread keeps appending
         window = self.plot_window
         if not samples:
             for curve in (self.target_curve, self.actual_curve, self.velocity_curve, self.current_curve,
@@ -1789,9 +1619,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, event):
         self.timer.stop()
+        self.controller.stop(wait=True)        # the tail returns to the center first
         if self.recorder.active:
             self._finish_recording()
         self.save_settings()
+        self.controller.close()
         event.accept()
 
 
@@ -1807,41 +1639,46 @@ def _light_palette():
     return palette
 
 
-def main(args=None):
-    rclpy.init(args=args)
-    recorder = Recorder()
-    node = GuiNode(recorder)
-    executor = SingleThreadedExecutor()
-    executor.add_node(node)
+def _remove_empty_recording(path):
+    """Delete a recording folder that only holds the CSV header (start failed)."""
+    try:
+        for name in os.listdir(path):
+            os.remove(os.path.join(path, name))
+        os.rmdir(path)
+    except OSError:
+        pass
 
-    def spin():
-        try:
-            executor.spin()
-        except ExternalShutdownException:
-            pass
-    spin_thread = threading.Thread(target=spin, daemon=True)
-    spin_thread.start()
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='OmniFish tail GUI')
+    parser.add_argument('--config', help='settings file (default: config/tail.yaml)')
+    args = parser.parse_args(argv)
+    try:
+        config = load_config(args.config)
+    except Exception as error:
+        sys.exit(f'Could not read the config file: {error}')
+
+    recorder = Recorder()
+    state = LiveState(recorder)
+    controller = TailController(on_sample=state.on_sample, on_running=state.on_running, on_log=state.on_log)
 
     QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_EnableHighDpiScaling, True)
     QtWidgets.QApplication.setAttribute(QtCore.Qt.AA_UseHighDpiPixmaps, True)
-    app = QtWidgets.QApplication(sys.argv[:1])   # ROS arguments are not for Qt
+    app = QtWidgets.QApplication(sys.argv[:1])
     app.setStyle('Fusion')
     app.setPalette(_light_palette())
     app.setStyleSheet(STYLE)
-    window = MainWindow(node, recorder)
+    config_path = args.config or (DEFAULT_CONFIG if os.path.exists(DEFAULT_CONFIG) else None)
+    window = MainWindow(controller, state, recorder, config, config_path)
     window.show()
-    # Ctrl+C / SIGTERM (e.g. from ros2 launch) close the window cleanly
+    # Ctrl+C in the terminal closes the window cleanly (the tail returns to the center first)
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: QtCore.QTimer.singleShot(0, window.close))
     try:
         app.exec_()
     finally:
+        controller.close()
         recorder.stop()
-        # Order matters: stop ROS first so spin() returns, then destroy the node
-        if rclpy.ok():
-            rclpy.shutdown()
-        spin_thread.join(timeout=2.0)
-        node.destroy_node()
 
 
 if __name__ == '__main__':
