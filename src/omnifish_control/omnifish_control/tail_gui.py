@@ -1031,7 +1031,7 @@ class MainWindow(QtWidgets.QMainWindow):
         layout.addLayout(modes)
 
         # shared
-        self.center = ParamSlider('Center angle', '°', 0.0, 180.0, 0.5, 87.0, 1)
+        self.center = ParamSlider('Center angle', '°', 0.0, 200.0, 0.5, 87.0, 1)
         self.amplitude = ParamSlider('Amplitude', '°', 0.0, 90.0, 0.5, 30.0, 1)
         layout.addWidget(self.center)
         layout.addWidget(self.amplitude)
