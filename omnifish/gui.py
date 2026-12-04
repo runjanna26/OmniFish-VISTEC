@@ -690,11 +690,12 @@ class ComparePage(QtWidgets.QWidget):
         if not cycles:
             self._fill_row(row, trial, [trial['name'], '0', '—', '—', '—', '—', '—', '—'])
             return
-        if not all(np.isfinite(extract(c)).all() for c in cycles):
+        if not all(np.isfinite(extract(c.window)).all() for c in cycles):
             self._fill_row(row, trial, [trial['name'], f'{len(cycles)}', '—', '—', '—', '—', '—', '—'])
             return     # this sensor was not recorded in this trial (older recording)
+        # time-based phase: 0 % / 100 % at the exact crossing times (see cycles.py)
         phase = np.linspace(0.0, 100.0, points)
-        stack = np.array([np.interp(phase, np.linspace(0.0, 100.0, len(c)), extract(c)) for c in cycles])
+        stack = np.array([c.resample(extract(c.window), points)[1] for c in cycles])
         color = QtGui.QColor(trial['color'])
 
         # all single cycles as one curve (NaN breaks between cycles) - thin and faint
@@ -714,11 +715,11 @@ class ComparePage(QtWidgets.QWidget):
         self.plot.addItem(pg.FillBetweenItem(upper, lower, brush=pg.mkBrush(band)))
         self.plot.plot(phase, mean, pen=pg.mkPen(color, width=3), name=f'{trial["name"]}  (n={len(cycles)})')
 
-        periods = np.array([c[-1, 0] - c[0, 0] for c in cycles])
+        periods = np.array([c.period_s for c in cycles])
         lengths = np.array([len(c) for c in cycles])
         self._fill_row(row, trial, [trial['name'], f'{len(cycles)}',
                                     f'{periods.mean():.3f} ± {periods.std():.3f}', f'{lengths.mean():.0f}']
-                       + self._stats(np.concatenate([extract(c) for c in cycles])))
+                       + self._stats(np.concatenate([extract(c.samples) for c in cycles])))
 
 
 # ================================================================ main window

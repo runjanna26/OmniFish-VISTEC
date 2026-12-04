@@ -163,7 +163,9 @@ Recordings from the earlier ROS 2 version have the same layout plus a `.db3` bag
 **How cycles are cut:**
 - **Rule:** a cycle starts at each rising zero-crossing of the commanded angle minus the center, using the `OnlineGaitSegmenter` rule. Values within 1 % of the amplitude count as zero.
 - **Partial cycles** before the first crossing and after the last are dropped.
-- **Resampling:** each cycle is resampled to 100 points.
+- **Phase is based on time.** 0 % is the exact crossing time, interpolated between the two samples around it, and 100 % is the next crossing. Each cycle is resampled at 100 evenly spaced phases.
+  - This is unlike `OnlineGaitSegmenter.normalize_cycle`, which spaces the samples evenly. The time-based phase stays exact when the loop timing varies, as it does more on Windows.
+  - The same programmed command therefore gives the same curve in every cycle (spread below 0.1°).
 - **Columns:**
   - always: `phase_pct, t_s, target_angle_deg, actual_angle_deg, velocity_rpm, current_ma`
   - added for recordings with impedance data: `stiffness_k, damping_d, feedforward_f, torque_cmd_nm, goal_current_ma`

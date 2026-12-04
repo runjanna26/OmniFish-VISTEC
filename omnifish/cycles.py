@@ -1,20 +1,26 @@
 """Cut OmniFish recordings into tail-beat cycles and save them as ONE JSON file per trial (for NN training).
 
-Cycles are cut with OnlineGaitSegmenter (gait_cycle_cut.py): a new cycle starts at every
-rising zero-crossing of the reference signal. The reference is the COMMANDED tail wave around
-its center (target angle - center), the counterpart of the CPG signal used in the walking
-projects. The partial cycles before the first and after the last crossing are dropped.
+Which samples belong to which cycle follows OnlineGaitSegmenter (gait_cycle_cut.py): a new cycle
+starts at every rising zero-crossing of the reference signal. The reference is the COMMANDED tail
+wave around its center (target angle - center), the counterpart of the CPG signal used in the
+walking projects. The partial cycles before the first and after the last crossing are dropped.
+
+Phase (0-100 %) is based on TIME, not on the sample number: 0 % is the exact crossing time
+(interpolated between the last sample below zero and the first at/above it) and 100 % is the next
+crossing. Each cycle is resampled at those phases. Unlike OnlineGaitSegmenter.normalize_cycle (which
+spaces the samples evenly), this stays exact when the loop timing varies and when the crossing
+falls between two samples, so the same programmed command gives the same curve in every cycle.
 
 Recording data layout (as loaded by the GUI): rows of t, target_deg, actual_deg, velocity_raw, current_mA
 
 JSON layout (<recording>/<trial>_cycles.json):
     {
-      "format": "omnifish-cycles-v1", "trial": ..., "label": "water", "source": ...,
+      "format": "omnifish-cycles-v2", "trial": ..., "label": "water", "source": ...,
       "points_per_cycle": 100,            # 0 = raw samples (cycles then differ in length)
       "columns": ["phase_pct", "t_s", "target_angle_deg", ...],
       "cut": ..., "center_deg": 87.0, "n_cycles": 14,
       "cycles": [
-        {"cycle": 1, "start_s": 0.67, "period_s": 0.66, "samples": 67,
+        {"cycle": 1, "start_s": 0.6667, "period_s": 0.6667, "samples": 67,   # exact crossing times
          "data": {"phase_pct": [...], "t_s": [...], "target_angle_deg": [...], ...}},
         ...
       ]
@@ -32,7 +38,7 @@ from .gait_cycle_cut import OnlineGaitSegmenter
 from .paths import long_path, replace_file
 from .waveforms import ZERO_SNAP
 
-FORMAT = 'omnifish-cycles-v1'
+FORMAT = 'omnifish-cycles-v2'    # v2: time-based phase (v1: by sample number)
 VELOCITY_RPM_PER_UNIT = 0.229
 CYCLE_COLUMNS = ['phase_pct', 't_s', 'target_angle_deg', 'actual_angle_deg', 'velocity_rpm', 'current_ma']
 # Added when the recording has impedance data (data columns 5-9: K, D, F, tau, goal current)
@@ -40,6 +46,8 @@ IMPEDANCE_COLUMNS = ['stiffness_k', 'damping_d', 'feedforward_f', 'torque_cmd_nm
 MIN_SAMPLES = 5     # ignore "cycles" shorter than this (e.g. noise around a zero-amplitude command)
 CUT_RULE = ('rising zero-crossing of (target_angle_deg - center_deg), values within 1 % of the '
             'amplitude count as 0, OnlineGaitSegmenter')
+PHASE_RULE = ('time-based: 0 % = interpolated crossing time, 100 % = the next crossing; '
+              'each cycle linearly interpolated at the phase points')
 
 
 def _center(data):
@@ -47,22 +55,84 @@ def _center(data):
     return 0.5 * (target.max() + target.min())   # = center angle for a symmetric sine / CPG
 
 
-def cut_cycles(data, min_samples=MIN_SAMPLES):
-    """Returns a list of raw cycles, each an (n, 5) array with the recording's columns."""
-    if len(data) < 2:
-        return []
+class Cycle:
+    """One tail-beat cycle.
+
+    samples       the recording's rows of this cycle (from the crossing sample up to the one
+                  before the next crossing - the same rows OnlineGaitSegmenter returns)
+    start_s       exact time of the rising zero-crossing that starts the cycle
+    end_s         exact time of the next one (= the start of the following cycle)
+    window        samples plus one row before and one after, so every phase can be interpolated
+    """
+
+    def __init__(self, window, start_s, end_s):
+        self.window = window
+        self.samples = window[1:-1]
+        self.start_s = start_s
+        self.end_s = end_s
+
+    @property
+    def period_s(self):
+        return self.end_s - self.start_s
+
+    def __len__(self):
+        return len(self.samples)
+
+    def phase(self, t):
+        """Phase in % for times t (0 at start_s, 100 at end_s)."""
+        return (np.asarray(t) - self.start_s) / self.period_s * 100.0
+
+    def resample(self, values, points=101):
+        """values: one number per window row -> (phase %, values at evenly spaced phases 0..100)."""
+        phase = np.linspace(0.0, 100.0, points)
+        return phase, np.interp(phase, self.phase(self.window[:, 0]), values)
+
+
+def _reference(data):
+    """Command around its center; values within ZERO_SNAP of the amplitude count as 0 (the same
+    snap as the controller's CycleCounter, so the first sample - the wave starts at the center - is
+    never taken as a crossing)."""
     target = data[:, 1]
     reference = target - _center(data)
-    # same zero-snap as the controller's CycleCounter: values within 1 % of the amplitude count as
-    # 0, so the first sample (the wave starts at the center) is never taken as a crossing
-    reference[np.abs(reference) < ZERO_SNAP * 0.5 * (target.max() - target.min())] = 0.0
-    segmenter = OnlineGaitSegmenter()
+    snapped = reference.copy()
+    snapped[np.abs(reference) < ZERO_SNAP * 0.5 * (target.max() - target.min())] = 0.0
+    return reference, snapped
+
+
+def _crossing_time(data, reference, i):
+    """Interpolated time between rows i-1 (below zero) and i (at/above zero)."""
+    r0, r1 = reference[i - 1], reference[i]
+    fraction = 1.0 if r1 <= r0 else min(max(-r0 / (r1 - r0), 0.0), 1.0)
+    return data[i - 1, 0] + fraction * (data[i, 0] - data[i - 1, 0])
+
+
+def cut_cycles(data, min_samples=MIN_SAMPLES):
+    """Returns the complete cycles of a recording as Cycle objects."""
+    if len(data) < 3:
+        return []
+    reference, snapped = _reference(data)
+    # rising crossings exactly as OnlineGaitSegmenter detects them (its previous value starts at 0)
+    previous = np.concatenate([[0.0], snapped[:-1]])
+    starts = np.flatnonzero((previous < 0.0) & (snapped >= 0.0))
     cycles = []
-    for row, reference in zip(data, reference):
-        cycle = segmenter.add_data_point(float(reference), row)
-        if cycle is not None and len(cycle) >= min_samples:
-            cycles.append(cycle)
+    for first, nxt in zip(starts[:-1], starts[1:]):
+        if nxt - first < min_samples:
+            continue
+        cycles.append(Cycle(data[first - 1:nxt + 1],
+                            _crossing_time(data, reference, first), _crossing_time(data, reference, nxt)))
     return cycles
+
+
+def segmenter_cycles(data):
+    """The raw cycles OnlineGaitSegmenter itself returns (for checking cut_cycles against it)."""
+    _, snapped = _reference(data)
+    segmenter = OnlineGaitSegmenter()
+    out = []
+    for row, value in zip(data, snapped):
+        cycle = segmenter.add_data_point(float(value), row)
+        if cycle is not None and len(cycle) >= MIN_SAMPLES:
+            out.append(cycle)
+    return out
 
 
 def has_impedance(data):
@@ -74,17 +144,23 @@ def columns_for(data):
     return CYCLE_COLUMNS + (IMPEDANCE_COLUMNS if has_impedance(data) else [])
 
 
-def cycle_table(cycle, points=100, impedance=False):
-    """One cycle as CYCLE_COLUMNS (+ IMPEDANCE_COLUMNS). points > 0: resampled to that many points
-    (OnlineGaitSegmenter.normalize_cycle); points = 0: the raw samples."""
-    columns = [cycle[:, 0], cycle[:, 1], cycle[:, 2], cycle[:, 3] * VELOCITY_RPM_PER_UNIT, cycle[:, 4]]
+def _feature_columns(rows, impedance):
+    columns = [rows[:, 0], rows[:, 1], rows[:, 2], rows[:, 3] * VELOCITY_RPM_PER_UNIT, rows[:, 4]]
     if impedance:
-        columns += [cycle[:, i] for i in range(5, 10)]
-    features = np.column_stack(columns)
-    if points:
-        features = OnlineGaitSegmenter.normalize_cycle(features, num_points=points)
-    phase = np.linspace(0.0, 100.0, len(features))
-    return np.column_stack([phase, features])
+        columns += [rows[:, i] for i in range(5, 10)]
+    return np.column_stack(columns)
+
+
+def cycle_table(cycle, points=100, impedance=False):
+    """One cycle as CYCLE_COLUMNS (+ IMPEDANCE_COLUMNS).
+    points > 0: interpolated at that many evenly spaced phases 0..100 % (time-based);
+    points = 0: the raw samples, with their time-based phase."""
+    if not points:
+        return np.column_stack([cycle.phase(cycle.samples[:, 0]), _feature_columns(cycle.samples, impedance)])
+    window = _feature_columns(cycle.window, impedance)
+    phase = np.linspace(0.0, 100.0, points)
+    x = cycle.phase(cycle.window[:, 0])
+    return np.column_stack([phase] + [np.interp(phase, x, window[:, j]) for j in range(window.shape[1])])
 
 
 def trial_label(trial_name):
@@ -111,7 +187,7 @@ def export_cycles(trial_name, data, json_path, points=100, cycles=None, source='
     impedance = has_impedance(data)
     columns = columns_for(data)
     header = dict(format=FORMAT, trial=trial_name, label=trial_label(trial_name), source=source,
-                  points_per_cycle=int(points), columns=columns, cut=CUT_RULE,
+                  points_per_cycle=int(points), columns=columns, cut=CUT_RULE, phase=PHASE_RULE,
                   center_deg=round(float(_center(data)), 4) if len(data) else None,
                   control=('muscle' if impedance and np.any(data[:, 9] != 0) else 'position'),
                   n_cycles=len(cycles))
@@ -119,8 +195,8 @@ def export_cycles(trial_name, data, json_path, points=100, cycles=None, source='
     for number, cycle in enumerate(cycles, start=1):
         table = cycle_table(cycle, points, impedance)
         entries.append(dict(
-            cycle=number, start_s=round(float(cycle[0, 0]), 4),
-            period_s=round(float(cycle[-1, 0] - cycle[0, 0]), 4), samples=len(cycle),
+            cycle=number, start_s=round(float(cycle.start_s), 5),
+            period_s=round(float(cycle.period_s), 5), samples=len(cycle),
             data={name: [float(f'{v:.6g}') for v in table[:, i]] for i, name in enumerate(columns)}))
 
     # Header fields one per line, then one line per cycle: valid JSON that stays readable
