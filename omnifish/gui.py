@@ -18,6 +18,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 
 import numpy as np
 import pyqtgraph as pg
@@ -26,6 +27,7 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from .config import DEFAULT_CONFIG, DEFAULT_RECORDING_DIR, MOTION_DEFAULTS, MOTOR_DEFAULTS, load_config
 from .controller import TailController, print_log
 from .cycles import cut_cycles, cycles_json_path, export_cycles
+from .paths import replace_file
 from .recording import Recorder, is_recording, load_trials, stamped
 from .tail_motor import list_serial_ports
 
@@ -599,7 +601,12 @@ class ComparePage(QtWidgets.QWidget):
 
     def export_path(self, path):
         """Export the cycles of every loaded trial that came from this recording."""
-        return self.export_trials([t for t in self.trials if t['path'] == path])
+        key = os.path.normcase(os.path.normpath(path))
+        trials = [t for t in self.trials if os.path.normcase(os.path.normpath(t['path'])) == key]
+        if not trials:
+            load_trials(path)           # raises the reason it could not be loaded
+            raise RuntimeError('the recording was not loaded')
+        return self.export_trials(trials)
 
     def export_ticked(self):
         ticked = [t for t in self.trials if t['item'].checkState() == QtCore.Qt.Checked]
@@ -607,7 +614,8 @@ class ComparePage(QtWidgets.QWidget):
             return self.say('Tick the trials whose cycles you want to export', True)
         try:
             total, files = self.export_trials(ticked)
-        except OSError as error:
+        except Exception as error:
+            print_log('error', f'cycle export failed:\n{traceback.format_exc()}')
             return self.say(f'Export failed: {error}', True)
         where = files[0] if len(files) == 1 else f'{len(files)} *_cycles.json files (one in each recording folder)'
         points = self.points_spin.value()
@@ -1304,7 +1312,7 @@ class MainWindow(QtWidgets.QMainWindow):
             tmp = SETTINGS_PATH + '.tmp'
             with open(tmp, 'w', encoding='utf-8') as f:
                 json.dump(self._settings(), f, indent=2)
-            os.replace(tmp, SETTINGS_PATH)      # never leave a half-written file
+            replace_file(tmp, SETTINGS_PATH)    # never leave a half-written file
         except OSError as error:
             self._say(f'Could not save settings: {error}', error=True)
 
@@ -1496,7 +1504,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     cycles, files = self.compare.export_path(path)
                     message += f'  ·  {cycles} cycles → ' + ', '.join(os.path.basename(f) for f in files)
                 except Exception as error:
-                    message += f'  ·  cycle export failed: {error}'
+                    print_log('error', f'cycle export of {path} failed:\n{traceback.format_exc()}')
+                    return self._say(f'{message}  ·  cycle export FAILED: {error}', error=True)
         self._say(message)
 
     # ------------------------------------------------------------ periodic update

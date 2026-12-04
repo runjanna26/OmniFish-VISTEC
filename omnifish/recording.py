@@ -5,13 +5,14 @@ control-loop step) and, once cut, <trial>_cycles.json (see cycles.py). Recording
 earlier ROS 2 version have the same folder layout plus a .db3 bag, and are read through their CSV.
 """
 import csv
-import glob
 import os
 import threading
 import time
 from datetime import datetime
 
 import numpy as np
+
+from .paths import files_ending, long_path
 
 CSV_HEADER = ['Time (s)', 'Target Angle (deg)', 'Actual Angle (deg)', 'Velocity (raw)',
               'Current (mA)', 'Frequency (Hz)', 'phi (rad/step)',
@@ -69,9 +70,9 @@ class Recorder:
             raise RuntimeError('already recording')
         folder = os.path.expanduser(folder.strip() or '.')
         path = unique_path(os.path.join(folder, stamped(name)))   # time the recording starts
-        os.makedirs(path)
+        os.makedirs(long_path(path))
         csv_path = os.path.join(path, os.path.basename(path) + '.csv')
-        file = open(csv_path, 'w', newline='', encoding='utf-8')
+        file = open(long_path(csv_path), 'w', newline='', encoding='utf-8')
         writer = csv.writer(file)
         writer.writerow(CSV_HEADER)
         with self._lock:
@@ -109,7 +110,7 @@ def read_csv(path):
     CSVs with impedance have K, D, F, tau, goal current in columns 8-12).
     Returns an (n, DATA_COLUMNS) array; impedance columns are NaN where they were not recorded."""
     rows = []
-    with open(path, encoding='utf-8', errors='replace') as f:
+    with open(long_path(path), encoding='utf-8', errors='replace') as f:
         for line in f:
             parts = line.strip().split(',')
             if len(parts) < 5:
@@ -124,9 +125,8 @@ def read_csv(path):
 
 
 def is_recording(path):
-    if os.path.isdir(path):
-        return bool(glob.glob(os.path.join(path, '*.csv'))) or \
-            os.path.exists(os.path.join(path, 'metadata.yaml'))
+    if os.path.isdir(long_path(path)):
+        return bool(files_ending(path, '.csv')) or os.path.exists(long_path(os.path.join(path, 'metadata.yaml')))
     return path.lower().endswith('.csv')
 
 
@@ -136,12 +136,12 @@ def load_trials(path):
     path = os.path.normpath(path)
     if path.endswith('.db3'):
         path = os.path.dirname(path)
-    if os.path.isdir(path):
+    if os.path.isdir(long_path(path)):
         name = os.path.basename(path)
-        csvs = sorted(glob.glob(os.path.join(path, '*.csv')))
+        csvs = files_ending(path, '.csv')
         if csvs:
             data = read_csv(csvs[0])
-        elif os.path.exists(os.path.join(path, 'metadata.yaml')):
+        elif os.path.exists(long_path(os.path.join(path, 'metadata.yaml'))):
             raise ValueError('ROS 2 bag without a CSV copy: open it on a ROS 2 computer and export a CSV')
         else:
             raise ValueError(f'{path} is not a recording')

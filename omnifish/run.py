@@ -80,10 +80,13 @@ def main(argv=None):
     if path:
         print(f'saved {count} samples to {path}')
         if count and not args.no_cycles:
-            for trial, data in load_trials(path):
-                json_path = cycles_json_path(path, trial)
-                n = export_cycles(trial, data, json_path, args.points, source=path)
-                print(f'{n} cycles -> {os.path.basename(json_path)}')
+            try:
+                for trial, data in load_trials(path):
+                    json_path = cycles_json_path(path, trial)
+                    n = export_cycles(trial, data, json_path, args.points, source=path)
+                    print(f'{n} cycles -> {os.path.basename(json_path)}')
+            except Exception as error:
+                sys.exit(f'cycle export FAILED: {error}')
 
 
 if __name__ == '__main__':

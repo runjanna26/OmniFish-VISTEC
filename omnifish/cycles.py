@@ -29,6 +29,7 @@ import re
 import numpy as np
 
 from .gait_cycle_cut import OnlineGaitSegmenter
+from .paths import long_path, replace_file
 from .waveforms import ZERO_SNAP
 
 FORMAT = 'omnifish-cycles-v1'
@@ -100,7 +101,7 @@ def cycles_json_path(recording_path, trial_name):
     recording_path = os.path.normpath(recording_path)
     if recording_path.endswith('.db3'):
         recording_path = os.path.dirname(recording_path)
-    folder = recording_path if os.path.isdir(recording_path) else os.path.dirname(recording_path)
+    folder = recording_path if os.path.isdir(long_path(recording_path)) else os.path.dirname(recording_path)
     return os.path.join(folder, f'{safe_name(trial_name)}_cycles.json')
 
 
@@ -127,11 +128,19 @@ def export_cycles(trial_name, data, json_path, points=100, cycles=None, source='
     lines.append('  "cycles": [')
     lines.append(',\n'.join('    ' + json.dumps(e, separators=(',', ':')) for e in entries))
     lines += ['  ]', '}']
-    os.makedirs(os.path.dirname(json_path) or '.', exist_ok=True)
-    tmp = json_path + '.tmp'
-    with open(tmp, 'w') as f:
-        f.write('\n'.join(lines) + '\n')
-    os.replace(tmp, json_path)      # never leave a half-written file
+    os.makedirs(long_path(os.path.dirname(json_path) or '.'), exist_ok=True)
+    target = long_path(json_path)
+    tmp = target + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write('\n'.join(lines) + '\n')
+        replace_file(tmp, target)   # never leave a half-written file; retried while Windows locks it
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return len(cycles)
 
 
@@ -140,7 +149,7 @@ def load_cycles(json_path, columns=None):
     """Returns (X, meta). X: (n_cycles, points, n_features) array if all cycles have the same
     length (resampled export), else a list of (n_i, n_features) arrays (raw export).
     columns: which features to stack (default: all except phase_pct)."""
-    with open(json_path) as f:
+    with open(long_path(json_path), encoding='utf-8') as f:
         meta = json.load(f)
     columns = columns or [c for c in meta['columns'] if c != 'phase_pct']
     cycles = [np.column_stack([c['data'][name] for name in columns]) for c in meta['cycles']]
@@ -158,7 +167,7 @@ def load_dataset(pattern, columns=None):
     if columns is None and paths:
         common = None
         for path in paths:
-            with open(path) as f:
+            with open(long_path(path), encoding='utf-8') as f:
                 names = [c for c in json.load(f)['columns'] if c != 'phase_pct']
             common = names if common is None else [c for c in common if c in names]
         columns = common
