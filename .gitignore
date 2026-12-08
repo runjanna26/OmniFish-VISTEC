@@ -21,3 +21,6 @@ venv/
 *.swp
 .DS_Store
 Thumbs.db
+
+# trained classifier models and evaluation plots (made by classifier/esn_classifier.py)
+classifier/results/

@@ -5,6 +5,7 @@
 - Start / stop runs
 - Live plots of angle (target vs. actual), velocity, current and the muscle model's K, D, torque
 - Record runs to CSV under a file name you choose, cut them into cycles (JSON), compare trials
+- Classify every tail-beat cycle live with a trained ESN model (classifier/esn_classifier.py)
 
 Run:  python -m omnifish            (or: python -m omnifish.gui --config my.yaml)
 """
@@ -27,7 +28,8 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from .config import DEFAULT_CONFIG, DEFAULT_RECORDING_DIR, MOTION_DEFAULTS, MOTOR_DEFAULTS, load_config
 from .controller import TailController, print_log
 from .cycles import cut_cycles, cycles_json_path, export_cycles
-from .paths import replace_file
+from .esn import EsnModel, LiveClassifier
+from .paths import long_path, replace_file
 from .recording import Recorder, is_recording, load_trials, stamped
 from .tail_motor import list_serial_ports
 
@@ -143,10 +145,12 @@ class LiveState:
         self.sample_count = 0
         self.running = False
         self.events = queue.Queue()                        # read by the Qt thread
+        self.classifier = LiveClassifier(lambda result: self.events.put(('classified', result)))
 
     # controller callbacks (controller thread)
     def on_sample(self, s):
         self.recorder.write(s)
+        self.classifier.feed(s)                            # only a queue.put; classified in its own thread
         self.samples.append((s.t, s.target_angle_deg, s.actual_angle_deg,
                              s.velocity_raw * VELOCITY_RPM_PER_UNIT, s.current_ma,
                              s.stiffness_k, s.damping_d, s.feedforward_f, s.torque_cmd_nm))
@@ -157,6 +161,9 @@ class LiveState:
         if running:
             self.samples.clear()
             self.latest = None
+            self.classifier.begin()
+        else:
+            self.classifier.end()
         self.running = running
         self.events.put(('running', running))
 
@@ -723,6 +730,181 @@ class ComparePage(QtWidgets.QWidget):
 
 
 # ================================================================ main window
+class ClassifierCard:
+    """Live ESN classification of every tail-beat cycle (model: classifier/esn_classifier.py → .npz).
+    While recording, each prediction is also written to <recording>/<name>_predictions.csv."""
+
+    PREDICTION_HEADER = ['cycle', 'start_s', 'period_s', 'samples', 'predicted', 'confidence']
+
+    def __init__(self, classifier, say):
+        self.classifier, self.say = classifier, say
+        self.model_path = ''
+        self.counts = collections.Counter()
+        self.latest = None
+        self.predictions_path = None
+
+        self.frame, layout = card('Cycle classifier')
+        row = QtWidgets.QHBoxLayout()
+        self.model_label = label('No model loaded', 'muted')
+        self.model_label.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        load = QtWidgets.QPushButton('Load model…')
+        load.setToolTip('ESN model (.npz) made by classifier/esn_classifier.py')
+        load.clicked.connect(self._browse)
+        row.addWidget(self.model_label, 1)
+        row.addWidget(load)
+        layout.addLayout(row)
+        self.info_label = label('Train one with classifier/esn_classifier.py, then load its esn_model.npz',
+                                'hint')
+        self.info_label.setWordWrap(True)
+        layout.addWidget(self.info_label)
+        self.enable_check = QtWidgets.QCheckBox('Classify each cycle during runs')
+        self.enable_check.setToolTip('Every complete tail-beat cycle (zero-crossing to zero-crossing of the '
+                                     'command) is classified in the background; the run is not slowed down')
+        self.enable_check.setEnabled(False)
+        self.enable_check.toggled.connect(self._enable)
+        layout.addWidget(self.enable_check)
+
+        result_row = QtWidgets.QHBoxLayout()
+        self.result_label = QtWidgets.QLabel('—')
+        self.result_label.setStyleSheet(f'font-size: 20pt; font-weight: 700; color: {DIM};')
+        self.detail_label = label('', 'hint')
+        self.detail_label.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
+        result_row.addWidget(self.result_label)
+        result_row.addStretch()
+        result_row.addWidget(self.detail_label)
+        layout.addLayout(result_row)
+        self.counts_label = label('', 'muted')
+        self.counts_label.setTextFormat(QtCore.Qt.RichText)
+        self.counts_label.setWordWrap(True)
+        layout.addWidget(self.counts_label)
+
+    # ---- model
+    def _browse(self):
+        start = os.path.dirname(self.model_path) if self.model_path else os.path.join(
+            os.path.dirname(DEFAULT_RECORDING_DIR), 'classifier', 'results')
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self.frame, 'Load ESN model', start, 'ESN model (*.npz)')
+        if path and self.load(path):
+            self.enable_check.setChecked(True)
+
+    def load(self, path, quiet=False):
+        try:
+            model = EsnModel.load(path)
+        except Exception as error:
+            self.say(f'Could not load the classifier model: {error}', error=True)
+            return False
+        self.classifier.model = model
+        self.model_path = path
+        self.model_label.setText(os.path.basename(path))
+        self.model_label.setToolTip(path)
+        info = model.info
+        recordings = info.get('recordings', [])
+        trained = (f'\nTrained on {sum(r.get("cycles", 0) for r in recordings)} cycles of '
+                   f'{len(recordings)} recordings' if recordings else '')
+        if info.get('cv_accuracy_pct') is not None:
+            trained += f' · cross-validated {info["cv_accuracy_pct"]:g} %'
+        self.info_label.setText(model.describe() + trained)
+        self.info_label.setToolTip('\n'.join(f'{r.get("recording")}: {r.get("label")}, {r.get("cycles")} cycles'
+                                             for r in recordings))
+        self.enable_check.setEnabled(True)
+        self.reset()
+        if not quiet:
+            self.say(f'Classifier model loaded: {os.path.basename(path)} ({" / ".join(model.classes)})')
+        return True
+
+    def _enable(self, on):
+        self.classifier.enabled = on
+        self._show()
+
+    @property
+    def active(self):
+        return self.classifier.active
+
+    # ---- runs and results
+    def reset(self):
+        self.counts = collections.Counter()
+        self.latest = None
+        self._show()
+
+    def start_run(self, recording_folder):
+        """A run started (Qt thread). recording_folder: where to write the predictions, or None."""
+        self.reset()
+        self.predictions_path = self._predictions_file(recording_folder)
+
+    @staticmethod
+    def _predictions_file(folder):
+        return os.path.join(folder, os.path.basename(folder) + '_predictions.csv') if folder else None
+
+    def handle(self, result, recording_folder):
+        if 'error' in result:
+            return self.say(f'Classifier: {result["error"]}', error=True)
+        self.latest = result
+        self.counts[result['label']] += 1
+        self._show()
+        if self.predictions_path is None and recording_folder:     # recording started during the run
+            self.predictions_path = self._predictions_file(recording_folder)
+        if self.predictions_path:
+            self._write(result)
+
+    def _write(self, result):
+        path = long_path(self.predictions_path)
+        try:
+            new = not os.path.exists(path)
+            with open(path, 'a', newline='', encoding='utf-8') as f:
+                if new:
+                    f.write(','.join(self.PREDICTION_HEADER + [f'p_{c}' for c in result['classes']]) + '\n')
+                f.write(','.join([str(result['cycle']), f'{result["start_s"]:.5f}', f'{result["period_s"]:.5f}',
+                                  str(result['samples']), result['label'], f'{result["confidence"]:.4f}'] +
+                                 [f'{result["probabilities"][c]:.4f}' for c in result['classes']]) + '\n')
+        except OSError as error:
+            self.say(f'Could not write predictions: {error}', error=True)
+            self.predictions_path = None
+
+    def _color(self, name):
+        model = self.classifier.model
+        classes = model.classes if model else []
+        return TRIAL_COLORS[classes.index(name) % len(TRIAL_COLORS)] if name in classes else TEXT
+
+    def _show(self):
+        r = self.latest
+        if r is None:
+            self.result_label.setText('—')
+            self.result_label.setStyleSheet(f'font-size: 20pt; font-weight: 700; color: {DIM};')
+            self.detail_label.setText('waiting for the first full cycle' if self.active else '')
+        else:
+            self.result_label.setText(r['label'])
+            self.result_label.setStyleSheet(f'font-size: 20pt; font-weight: 700; color: {self._color(r["label"])};')
+            self.detail_label.setText(f'{r["confidence"] * 100:.0f} %   ·   cycle {r["cycle"]}\n'
+                                      f'{r["period_s"]:.3f} s   ·   {r["compute_ms"]:.0f} ms')
+        model = self.classifier.model
+        total = sum(self.counts.values())
+        if not model or not total:
+            self.counts_label.setText('')
+            return
+        parts = [f'<span style="color:{self._color(c)}">●</span> {c} <b>{self.counts[c]}</b> '
+                 f'({self.counts[c] / total * 100:.0f} %)' for c in model.classes]
+        top, n = self.counts.most_common(1)[0]
+        self.counts_label.setText(f'This run: {" &nbsp; ".join(parts)}<br>Majority: '
+                                  f'<b style="color:{self._color(top)}">{top}</b> ({n}/{total} cycles)')
+
+    def pill(self):
+        """(color, text) for the header, or None when the classifier is off."""
+        if not self.active:
+            return None
+        r = self.latest
+        if r is None:
+            return DIM, 'Classifier ready'
+        return self._color(r['label']), f'{r["label"]} {r["confidence"] * 100:.0f} % · cycle {r["cycle"]}'
+
+    # ---- settings
+    def settings(self):
+        return dict(classifier_model=self.model_path, classifier_enabled=self.enable_check.isChecked())
+
+    def restore(self, s):
+        path = s.get('classifier_model')
+        if path and os.path.exists(path) and self.load(path, quiet=True):
+            self.enable_check.setChecked(bool(s.get('classifier_enabled', True)))
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, controller, state, recorder, config, config_path=None):
         super().__init__()
@@ -733,6 +915,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rate_counter = (time.monotonic(), 0)
         self.loop_rate = 0.0
         self.plot_window = 5
+        self.classifier = ClassifierCard(state.classifier, self._say)
 
         self.setWindowTitle('OmniFish Tail')
         self.resize(1360, 860)
@@ -807,7 +990,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.conn_pill = label('', 'pill')
         self.run_pill = label('', 'pill')
         self.rec_pill = label('', 'pill')
-        for pill in (self.conn_pill, self.run_pill, self.rec_pill):
+        self.class_pill = label('', 'pill')
+        self.class_pill.setToolTip('Latest cycle classification')
+        for pill in (self.class_pill, self.conn_pill, self.run_pill, self.rec_pill):
             pill.setTextFormat(QtCore.Qt.RichText)
             row.addWidget(pill)
         return row
@@ -819,6 +1004,7 @@ class MainWindow(QtWidgets.QMainWindow):
         layout.setSpacing(12)
         layout.addWidget(self._build_motion_card())
         layout.addWidget(self._build_recording_card())
+        layout.addWidget(self.classifier.frame)
         layout.addStretch()
 
         scroll = QtWidgets.QScrollArea()
@@ -1305,6 +1491,7 @@ class MainWindow(QtWidgets.QMainWindow):
             compare_view=self.compare.view, compare_sensor=self.compare.sensor,
             plot_window=self.plot_window, advanced_open=self.advanced_toggle.isChecked(),
             tab=self.tabs.currentIndex(),
+            **self.classifier.settings(),
             geometry=bytes(self.saveGeometry().toBase64()).decode())
 
     def save_settings(self):
@@ -1367,6 +1554,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.advanced_toggle.setChecked(bool(s.get('advanced_open', False)))
             if s.get('tab') in (0, 1):
                 self.tabs.setCurrentIndex(s['tab'])
+            self.classifier.restore(s)
             if s.get('geometry'):
                 self.restoreGeometry(QtCore.QByteArray.fromBase64(s['geometry'].encode()))
         except (TypeError, ValueError, KeyError):
@@ -1470,6 +1658,7 @@ class MainWindow(QtWidgets.QMainWindow):
         values = self._collect()
         auto = self.auto_record_check.isChecked() and not self.recorder.active
         path = None
+        self.state.classifier.set_wave(values['center_angle'], values['amplitude_deg'])
         try:
             if auto:
                 path = self.recorder.start(self.folder_edit.text(), self.name_edit.text(), auto=True)
@@ -1516,8 +1705,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 event = self.state.events.get_nowait()
             except queue.Empty:
                 break
-            if event[0] == 'running' and not event[1] and self.recorder.active and self.recorder.auto:
+            if event[0] == 'running' and event[1]:
+                self.classifier.start_run(self.recorder.path if self.recorder.active else None)
+            elif event[0] == 'running' and not event[1] and self.recorder.active and self.recorder.auto:
                 self._finish_recording()
+            elif event[0] == 'classified':
+                self.classifier.handle(event[1], self.recorder.path if self.recorder.active else None)
             elif event[0] == 'log' and event[1] != 'info':
                 self._say(event[2], error=True)   # warnings and errors (run aborted, slow loop, ...)
             elif event[0] == 'log' and event[2].startswith('run finished'):
@@ -1567,6 +1760,10 @@ class MainWindow(QtWidgets.QMainWindow):
                                                   f'{self.recorder.count} samples · {elapsed:.0f} s'))
         else:
             self.rec_pill.setText(self._pill(DIM, 'Not recording'))
+        classified = self.classifier.pill()
+        self.class_pill.setVisible(classified is not None)
+        if classified:
+            self.class_pill.setText(self._pill(*classified))
         name = self.name_edit.text().strip()
         full = f'Saved as  {stamped(name)}' if name else 'Enter a file name'
         width = max(self.name_preview.width(), 50)
@@ -1634,6 +1831,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self._finish_recording()
         self.save_settings()
         self.controller.close()
+        self.state.classifier.close()
         event.accept()
 
 

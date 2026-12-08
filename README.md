@@ -31,7 +31,10 @@ omnifish/
 ├── cycles.py                 cycle cutting, JSON export, dataset loading
 ├── gait_cycle_cut.py         OnlineGaitSegmenter (cycle cut rule)
 ├── waveforms.py              sine, SO(2) CPG, cycle counter
-└── muscle_model.py           adaptive impedance (muscle) model
+├── muscle_model.py           adaptive impedance (muscle) model
+└── esn.py                    live ESN cycle classifier (NumPy only)
+classifier/
+└── esn_classifier.py         train + evaluate the ESN classifier
 ```
 
 Recordings go to `recordings/`, which is not tracked by git.
@@ -182,6 +185,37 @@ X, labels, trials, columns = load_dataset('recordings/**/*_cycles.json')
 ```
 
 The label is the first part of the trial name, before the first `_` (for example `air` or `water`). It comes from the GUI's Label field or `--label`.
+
+## Cycle classifier (ESN)
+
+The GUI can classify every tail-beat cycle live, for example "leftup" vs "rightup", with an echo state network (ESN) you train on your recordings.
+
+**1. Train a model** on a computer with PyTorch. The GUI itself does not need it.
+
+```
+pip install torch scikit-learn optuna matplotlib
+python classifier/esn_classifier.py recordings --classes leftup rightup
+```
+
+- **Input:** recording folders or CSVs, or a folder that holds many recordings. The class is the part of each recording name (between `_`) that matches one of `--classes`.
+- **Cycles:** cut by `esn.py`, the same code the GUI uses live, so training and live use always match.
+- **Model:** `ESN_RR_Classification` from InteractiveSearchLocomotion `model_1_esn_rr/env_pred.py`. Point `--model-dir` at its folder if it is not in the default place.
+- **Hyperparameters:** found with CMA-ES (Optuna), as in `train_models_esn_rr.ipynb`, with input scaling added. The search only sees training cycles (nested cross-validation). Takes about 2–3 minutes.
+- **Input signal:** the current only by default (`--features`). Other signals: `actual_angle_deg`, `velocity_rpm` and the impedance columns.
+- **Output in `classifier/results/`:**
+  - `esn_model.npz`: load this in the GUI
+  - `esn_model.pt`: env_pred's own format
+  - `confusion_matrix.png`: 5-fold cross-validation and chronological hold-out
+  - `report.txt`
+
+**2. Use it in the GUI** (`python -m omnifish`):
+- In the **Cycle classifier** card, click **Load model…**, pick `esn_model.npz`, and tick **Classify each cycle during runs**.
+- **When cycles are classified:** each complete cycle, from one rising zero-crossing of the command to the next, is classified in a background thread. That takes about 25–100 ms per cycle, and the control loop is not slowed down.
+- **Where results show:** the header shows the latest class and confidence. The card shows the counts for this run and the majority.
+- **While recording,** each prediction is also written to `<recording>/<name>_predictions.csv`. Columns: `cycle, start_s, period_s, samples, predicted, confidence, p_<class>...`
+- The model and the on/off switch are remembered between sessions.
+
+Use the same motion settings (center, amplitude, frequency, control mode) as the recordings the model was trained on. A model trained on one recording per class may have learned that recording rather than the condition. Check it on new recordings.
 
 ## Troubleshooting
 
