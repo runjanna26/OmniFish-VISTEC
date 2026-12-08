@@ -34,7 +34,8 @@ omnifish/
 ├── muscle_model.py           adaptive impedance (muscle) model
 └── esn.py                    live ESN cycle classifier (NumPy only)
 classifier/
-└── esn_classifier.py         train + evaluate the ESN classifier
+├── esn_classifier.py         train + evaluate the ESN classifier
+└── env_pred.py               ESN model (copy from InteractiveSearchLocomotion)
 ```
 
 Recordings go to `recordings/`, which is not tracked by git.
@@ -199,13 +200,18 @@ python classifier/esn_classifier.py recordings --classes leftup rightup
 
 - **Input:** recording folders or CSVs, or a folder that holds many recordings. The class is the part of each recording name (between `_`) that matches one of `--classes`.
 - **Cycles:** cut by `esn.py`, the same code the GUI uses live, so training and live use always match.
-- **Model:** `ESN_RR_Classification` from InteractiveSearchLocomotion `model_1_esn_rr/env_pred.py`. Point `--model-dir` at its folder if it is not in the default place.
+- **Model:** `ESN_RR_Classification` in `classifier/env_pred.py`, a copy of InteractiveSearchLocomotion's `model_1_esn_rr/env_pred.py`. Nothing outside this project is needed.
 - **Hyperparameters:** found with CMA-ES (Optuna), as in `train_models_esn_rr.ipynb`, with input scaling added. The search only sees training cycles (nested cross-validation). Takes about 2–3 minutes.
 - **Input signal:** the current only by default (`--features`). Other signals: `actual_angle_deg`, `velocity_rpm` and the impedance columns.
-- **Output in `classifier/results/`:**
+- **Recordings at several settings** (for example center angles): `--group-by "_c(\d+)_"` also tests every center with a model that never saw it, and makes the search pick settings that carry over to an unseen center. Example with 3 classes recorded at 9 centers:
+  ```
+  python classifier/esn_classifier.py "recordings/*_08122026_1*" --classes left normal right --features current_ma actual_angle_deg --group-by "_c(\d+)_" --cma-reservoir 100 1500 --out classifier/results/left_normal_right_v2
+  ```
+  This takes about an hour.
+- **Output in `classifier/results/`** (or `--out`):
   - `esn_model.npz`: load this in the GUI
   - `esn_model.pt`: env_pred's own format
-  - `confusion_matrix.png`: 5-fold cross-validation and chronological hold-out
+  - `confusion_matrix.png`: 5-fold cross-validation, chronological hold-out, and leave one group out (with `--group-by`)
   - `report.txt`
 
 **2. Use it in the GUI** (`python -m omnifish`):

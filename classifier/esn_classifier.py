@@ -22,16 +22,21 @@ Evaluation
   1. Stratified k-fold cross-validation: every cycle is tested once by a model that never saw it.
      The confusion matrix sums the out-of-fold predictions.
   2. Chronological hold-out: the first part of each recording trains, the last part tests.
+  3. With --group-by REGEX (e.g. '_c(\\d+)_' = the center angle in the recording name): leave one group
+     out - train on all other groups, test on the unseen one. The search inside every training part
+     then also scores each trial by leaving one of its groups out, so the chosen settings are the ones
+     that carry over to a group the model has not seen.
 Finally the search runs on all cycles and that model is saved.
 
-Needs (training only; the GUI needs none of these): torch, scikit-learn, optuna, matplotlib, and
-env_pred.py (--model-dir).
+Needs (training only; the GUI needs none of these): torch, scikit-learn, optuna, matplotlib.
+env_pred.py (the ESN model) is in this folder; --model-dir points at another copy if needed.
 
 Example (from the OmniFish folder):
     python3 classifier/esn_classifier.py recordings --classes leftup rightup
 """
 import argparse
 import contextlib
+import re
 import glob
 import importlib.util
 import io
@@ -62,9 +67,8 @@ def _load_esn_module():
 
 
 esn = _load_esn_module()
-DEFAULT_MODEL_DIR = os.path.expanduser(
-    '~/BRAIN/InteractiveSearchLocomotion/software/util/enviroment_classifier/version_6_esn_rr/'
-    'classification_model_training/models/model_1_esn_rr')
+# env_pred.py is a copy of InteractiveSearchLocomotion model_1_esn_rr/env_pred.py, kept next to this script.
+DEFAULT_MODEL_DIR = os.path.dirname(os.path.abspath(__file__))
 # Current only: the leftup / rightup difference is a steady current offset at fixed points of the cycle.
 # The angle differs between recordings in a way that does not generalise (alone: below chance on the
 # chronological split) and made the ESN unstable. Change with --features.
@@ -158,6 +162,11 @@ def load(paths, classes, features, points):
     names = classes or sorted(set(ys))
     y = np.array([names.index(n) for n in ys])
     return np.array(xs), y, np.array(numbers), np.array(trials), names, summary
+
+
+def _natural(text):
+    """Sort key: '67' < '102'."""
+    return [int(p) if p.isdigit() else p for p in re.split(r'(\d+)', text)]
 
 
 def stratified_folds(y, k, seed):
@@ -274,8 +283,8 @@ def ridge_scores(states, y, fit_on, score_on, ridge, n_classes):
 class Searcher:
     """Chooses hyperparameters using only the given training cycles (k-fold CV inside them)."""
 
-    def __init__(self, args, X, y, n_classes):
-        self.args, self.X, self.y, self.n_classes = args, X, y, n_classes
+    def __init__(self, args, X, y, n_classes, groups=None):
+        self.args, self.X, self.y, self.n_classes, self.groups = args, X, y, n_classes, groups
         self.bank = ReservoirBank(X.shape[2], args.seed, args.threads)
 
     def _scaled(self, train):
@@ -306,7 +315,10 @@ class Searcher:
     def select(self, train, label):
         args = self.args
         x_scaled = self._scaled(train)
-        inner = [train[f] for f in stratified_folds(self.y[train], args.inner_folds, args.seed)]
+        if self.groups is not None and len(np.unique(self.groups[train])) > 1:
+            inner = [train[self.groups[train] == g] for g in np.unique(self.groups[train])]
+        else:
+            inner = [train[f] for f in stratified_folds(self.y[train], args.inner_folds, args.seed)]
         started = time.monotonic()
         if args.search == 'grid':
             best = max(self._grid(), key=lambda p: self.cv_score(p, x_scaled, train, inner))
@@ -412,11 +424,14 @@ def main():
                    metavar='FEATURE', help=f'inputs per cycle (default {DEFAULT_FEATURES}); '
                                            f'any of {", ".join(sorted(esn.FEATURES))}')
     p.add_argument('--points', type=int, default=100, help='points per cycle (time-based phase 0..100 %%)')
-    p.add_argument('--model-dir', default=DEFAULT_MODEL_DIR, help='folder holding env_pred.py')
+    p.add_argument('--model-dir', default=DEFAULT_MODEL_DIR, help='folder holding env_pred.py (default: this folder)')
     p.add_argument('--search', choices=['cma', 'grid'], default='cma')
     p.add_argument('--folds', type=int, default=5)
     p.add_argument('--inner-folds', type=int, default=4, help='folds used to score each search trial')
     p.add_argument('--test-fraction', type=float, default=0.2, help='chronological hold-out')
+    p.add_argument('--group-by', metavar='REGEX',
+                   help="leave-one-group-out evaluation and search; the regex's first capture group, "
+                        "found in the recording name, is the group (e.g. '_c(\\d+)_' = center angle)")
     p.add_argument('--seed', type=int, default=42)
     p.add_argument('--threads', type=int, default=min(8, os.cpu_count() or 1), help='torch threads in the search')
     p.add_argument('--out', default=DEFAULT_OUT, help='folder for the confusion-matrix plot, report, model')
@@ -459,7 +474,19 @@ def main():
            f'cycles: {len(X)} ({counts}), input per cycle {X.shape[1]} x {X.shape[2]} '
            f'({", ".join(args.features)})', f'hyperparameters: {search}', '']
     print('\n'.join(out), flush=True)
-    searcher = Searcher(args, X, y, len(names))
+    groups = None
+    if args.group_by:
+        found = [re.search(args.group_by, t) for t in trials]
+        missing = sorted({t for t, f in zip(trials, found) if not f})
+        if missing:
+            sys.exit(f'--group-by {args.group_by!r} not found in: {", ".join(missing)}')
+        groups = np.array([f.group(1) if f.groups() else f.group(0) for f in found])
+        if len(np.unique(groups)) < 2:
+            sys.exit(f'--group-by {args.group_by!r} gives only one group')
+        print(f'groups ({args.group_by}): {", ".join(sorted(set(groups), key=_natural))}', flush=True)
+        search += f'; with --group-by, scored by leaving one group out instead'
+        out[2] = f'hyperparameters: {search}'
+    searcher = Searcher(args, X, y, len(names), groups)
     everything = np.arange(len(y))
 
     # 1. stratified k-fold cross-validation (out-of-fold predictions; settings chosen per fold)
@@ -482,7 +509,24 @@ def main():
             report(f'chronological hold-out (train first {100 - args.test_fraction * 100:.0f} % '
                    f'of each recording, test last {args.test_fraction * 100:.0f} %)', m_time, names), '']
 
-    # 3. final model: search on all cycles, train on all cycles
+    # 3. leave one group out
+    m_group = None
+    if groups is not None:
+        pred = np.empty(len(y), dtype=int)
+        per_group = []
+        for g in sorted(set(groups), key=_natural):
+            test = np.flatnonzero(groups == g)
+            train = np.flatnonzero(groups != g)
+            params, inner = searcher.select(train, f'without {g}')
+            pred[test], _ = fit_predict(ESN, params, args.seed, X, y, train, test)
+            ok = np.sum(pred[test] == y[test])
+            per_group.append(f'  {g}: {ok}/{len(test)} correct ({ok / len(test) * 100:.0f} %), '
+                             f'trained on the other groups with {describe(params)} (inner {inner * 100:.1f} %)')
+        m_group = confusion(y, pred, len(names))
+        out += per_group + [report(f'leave one group out ({args.group_by}; every group tested by a model '
+                                   f'that never saw it)', m_group, names), '']
+
+    # 4. final model: search on all cycles, train on all cycles
     os.makedirs(args.out, exist_ok=True)
     params, inner = searcher.select(everything, 'final')
     model = make_model(ESN, params, args.seed)
@@ -497,6 +541,8 @@ def main():
         info=dict(created=datetime.now().isoformat(timespec='seconds'), recordings=summary,
                   hyperparameters={k: (v if isinstance(v, str) else float(v)) for k, v in params.items()},
                   search=search, cv_accuracy_pct=accuracy(m_cv), chronological_accuracy_pct=accuracy(m_time),
+                  **({'group_by': args.group_by, 'leave_one_group_out_accuracy_pct': accuracy(m_group)}
+                     if m_group is not None else {}),
                   inner_cv_pct=round(inner * 100, 1)))
     npz_path = os.path.join(args.out, 'esn_model.npz')
     portable.save(npz_path)
@@ -507,8 +553,10 @@ def main():
                f'  -> {os.path.join(args.out, "esn_model.pt")}   (env_pred ESN_RR_Classification.load_model)\n'
                f'  classes in order: {names}; input columns: {args.features}')
 
-    plot([(f'{args.folds}-fold cross-validation', m_cv), ('chronological hold-out', m_time)],
-         names, os.path.join(args.out, 'confusion_matrix.png'),
+    matrices = [(f'{args.folds}-fold cross-validation', m_cv), ('chronological hold-out', m_time)]
+    if m_group is not None:
+        matrices.append(('leave one group out (unseen group)', m_group))
+    plot(matrices, names, os.path.join(args.out, 'confusion_matrix.png'),
          f'ESN-RR, {search}\nfeatures: {", ".join(args.features)}')
     out.append(f'confusion matrix plot -> {os.path.join(args.out, "confusion_matrix.png")}')
     text = '\n'.join(out)
