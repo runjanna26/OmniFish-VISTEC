@@ -17,3 +17,6 @@ __pycache__/
 .idea/
 *.swp
 .DS_Store
+
+# trained classifier models and evaluation plots (made by classifier/esn_classifier.py)
+classifier/results/
